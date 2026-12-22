@@ -1,5 +1,9 @@
 # App Store release
 
+## GitHub Actions
+
+The **Build Madake for iPhone** workflow runs manually on GitHub's Xcode 27 runner and selects Xcode 27.2. It builds the app with its pinned Orca and transfer libraries. Each run keeps the unsigned IPA, matching source archive, and checksums as a single artifact for three days. The app links to that workflow run. For a public release, use a durable release page as the source URL and attach the matching archive there. [GitHub Actions storage limits](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+
 ## Build and source
 
 Earlier development builds used a patched prebuilt Orca archive. The Release build uses the pinned Orca Mobile source in `Scripts/orca-source.env`, built with the patches used by `Scripts/build-orca.sh`. The iOS patch uses Apple CommonCrypto for the Bambu 3MF file checksum. The local Release executable links the CommonCrypto checksum functions and contains no legacy OpenSSL implementation. Verify the archive and signed executable for each release. Keep the exact Xcode, SDK, patches, app commit and dependency versions with it.

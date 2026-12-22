@@ -18,6 +18,10 @@ mkdir -p "$root/MadakeSlicer" "$root/OrcaMobile" "$root/Dependencies/SwiftPM" "$
 for item in App PrintLAN.xcodeproj Scripts docs LICENSE README.md .gitignore; do
     rsync -a --exclude=xcuserdata --exclude=.DS_Store "$project/$item" "$root/MadakeSlicer/"
 done
+if [[ -d "$project/.github/workflows" ]]; then
+    mkdir -p "$root/MadakeSlicer/.github"
+    rsync -a "$project/.github/workflows" "$root/MadakeSlicer/.github/"
+fi
 
 # Use the locked upstream tree, then apply only the patches shipped in this archive.
 git -C "$orca" archive "$ORCA_REVISION" -- . \

@@ -1,0 +1,91 @@
+name: Build Madake for iPhone
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      CCACHE_DISABLE: '1'
+      ORCA_BUILD_JOBS: '3'
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check the toolchain and fetch Orca Mobile
+        shell: bash
+        run: |
+          xcodebuild -version
+          cmake --version
+          ninja --version
+          source Scripts/orca-source.env
+          git init "$RUNNER_TEMP/madake-orca"
+          git -C "$RUNNER_TEMP/madake-orca" fetch --depth 1 "$ORCA_REPOSITORY" "$ORCA_REVISION"
+          git -C "$RUNNER_TEMP/madake-orca" checkout --detach FETCH_HEAD
+
+      - name: Cache Orca and its source downloads
+        id: orca-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ${{ runner.temp }}/madake-orca/build/ios-xcframework/OrcaCore.xcframework
+            ${{ runner.temp }}/madake-orca/deps/DL_CACHE
+          key: orca-${{ runner.arch }}-xcode-27B52-${{ hashFiles('Scripts/orca-*.patch', 'Scripts/orca-source.env', 'Scripts/build-orca.sh', '.github/workflows/iphone-build.yml') }}
+
+      - name: Prepare the native libraries
+        shell: bash
+        env:
+          ORCA_CACHE_HIT: ${{ steps.orca-cache.outputs.cache-hit }}
+        run: |
+          if [[ "$ORCA_CACHE_HIT" == true ]]; then
+            Scripts/stage-orca.sh "$RUNNER_TEMP/madake-orca"
+          else
+            Scripts/build-orca.sh "$RUNNER_TEMP/madake-orca"
+          fi
+          mkdir -p "$RUNNER_TEMP/madake-transfer"
+          Scripts/build-transfer.sh "$RUNNER_TEMP/madake-transfer"
+
+      - name: Build the unsigned iPhone app
+        shell: bash
+        run: |
+          build_number=$((73 + GITHUB_RUN_NUMBER))
+          source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          xcodebuild -project PrintLAN.xcodeproj -scheme PrintLAN -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/madake-build" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/madake-packages" \
+            -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
+            CURRENT_PROJECT_VERSION="$build_number" MADAKE_SOURCE_URL="$source_url" \
+            CODE_SIGNING_ALLOWED=NO build
+
+      - name: Package the IPA with its corresponding source
+        shell: bash
+        run: |
+          app="$RUNNER_TEMP/madake-build/Build/Products/Release-iphoneos/PrintLAN.app"
+          test -x "$app/PrintLAN"
+          test -f "$app/Legal/AGPL-3.0.txt"
+          test -f "$app/OrcaProfiles/profiles/BBL/machine/Bambu Lab X2D 0.4 nozzle.json"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload" "$RUNNER_TEMP/madake-artifacts"
+          ditto "$app" "$RUNNER_TEMP/ipa/Payload/PrintLAN.app"
+          ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/ipa/Payload" \
+            "$RUNNER_TEMP/madake-artifacts/MadakeSlicer-unsigned.ipa"
+          Scripts/archive-source.sh "$RUNNER_TEMP/madake-artifacts/MadakeSlicer-source.tar.gz" \
+            "$RUNNER_TEMP/madake-orca" "$RUNNER_TEMP/madake-packages/checkouts" \
+            "$RUNNER_TEMP/madake-transfer"
+          cd "$RUNNER_TEMP/madake-artifacts"
+          shasum -a 256 MadakeSlicer-unsigned.ipa MadakeSlicer-source.tar.gz > SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Madake-iPhone-${{ github.run_number }}
+          path: ${{ runner.temp }}/madake-artifacts/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
