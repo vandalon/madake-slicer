@@ -1,0 +1,13 @@
+OrcaBuild/
+xcuserdata/
+
+TransferBuild/
+
+.DS_Store
+DerivedData/
+build/
+*.xcarchive
+*.ipa
+*.mobileprovision
+*.p12
+*.log

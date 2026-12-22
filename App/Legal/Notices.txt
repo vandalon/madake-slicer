@@ -1,0 +1,13 @@
+Copyright 2026 Madake Slicer contributors.
+
+Madake Slicer uses OrcaSlicer and the Orca Mobile port. You may copy, modify, and redistribute Madake Slicer under the GNU Affero General Public License, version 3. The app comes without warranty. Individual third-party components keep their own licenses. For the full terms, open GNU AGPL v3 under Open Source Licenses.
+
+The Orca core uses Open CASCADE Technology for STEP geometry and includes libnoise (copyright 2003–2004 Jason Bevins), CGAL, GMP, MPFR, and other libraries. See the accompanying notices and the pinned dependency recipes in the source.
+
+The bundled Bambu printer, process, and filament presets come from the BBL profile collection in the pinned Orca Mobile source tree and include contributions from Bambu Studio and OrcaSlicer. The corresponding source includes the presets, native dependency sources, and scripts to rebuild the app with modified libraries.
+
+BambuPrinterCA.pem is an unchanged copy of resources/cert/printer.cer from Bambu Studio and the pinned Orca Mobile tree. It contains public Bambu Lab certificates used to authenticate the printer on the local network.
+
+CocoaMQTT is used under the Eclipse Distribution License option. Its upstream repository also provides the Eclipse Public License option. MqttCocoaAsyncSocket is used under its BSD license option. See the accompanying notices for Starscream, ZIPFoundation, curl, and Mbed TLS.
+
+Madake Slicer is an independent project. Bambu Lab, Bambu Studio, and MakerWorld identify third-party products and services.

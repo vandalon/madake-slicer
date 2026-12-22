@@ -1,0 +1,13 @@
+#include? "../OrcaBuild/Local.xcconfig"
+
+CLANG_CXX_LANGUAGE_STANDARD = c++20
+SWIFT_OBJC_BRIDGING_HEADER = App/PrintLAN-Bridging-Header.h
+ALWAYS_SEARCH_USER_PATHS = NO
+
+#include? "../TransferBuild/Local.xcconfig"
+
+GCC_PREPROCESSOR_DEFINITIONS[sdk=iphoneos*] = $(inherited) $(PRINTLAN_ORCA_DEFINES)
+OTHER_CPLUSPLUSFLAGS[sdk=iphoneos*] = $(inherited) $(PRINTLAN_FTPS_CFLAGS)
+HEADER_SEARCH_PATHS[sdk=iphoneos*] = $(inherited) $(PRINTLAN_ORCA_HEADERS) $(PRINTLAN_FTPS_HEADERS)
+LIBRARY_SEARCH_PATHS[sdk=iphoneos*] = $(inherited) $(PRINTLAN_ORCA_LIBRARIES) $(PRINTLAN_FTPS_LIBRARIES)
+OTHER_LDFLAGS[sdk=iphoneos*] = $(inherited) $(PRINTLAN_ORCA_LDFLAGS) $(PRINTLAN_FTPS_LDFLAGS)

@@ -1,0 +1,1344 @@
+import Metal
+import ImageIO
+import SceneKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+func L(_ key: String) -> String {
+    let choice = UserDefaults.standard.string(forKey: "printLANLanguage") ?? "en"
+    let language = choice == "system" ? Locale.preferredLanguages.first ?? "en" : choice
+    if language.hasPrefix("nl") { return key }
+    guard let path = Bundle.main.path(forResource: "en", ofType: "lproj"),
+          let bundle = Bundle(path: path) else { return key }
+    return bundle.localizedString(forKey: key, value: nil, table: nil)
+}
+
+@main
+struct PrintLANApp: App {
+    @AppStorage("printLANLanguage") private var language = "en"
+    @AppStorage("printLANAccent") private var accent: PrintLANAccent = .iceBlue
+    var body: some Scene {
+        WindowGroup {
+            PrintLANHome()
+                .environment(\.printLANAccent, accent)
+                .environment(\.locale, language == "system" ? .autoupdatingCurrent : Locale(identifier: language))
+        }
+    }
+}
+
+private struct PrintLANHome: View {
+    private enum Tab: String { case projects, printer }
+    @Environment(\.printLANAccent) private var accent
+    @AppStorage("printLANLastTab") private var tab: Tab = .projects
+    @State private var incomingFile: URL?
+    @StateObject private var connection = PrinterConnection()
+    @State private var pendingJob: PrinterJob?
+    @AppStorage("printLANPrintDefaults") private var printDefaults = PrinterStartOptions()
+    @State private var pendingOptions: PrinterStartOptions?
+    @State private var pendingAssignments: [Int: Int] = [:]
+    @State private var pendingUseAMS = false
+
+    var body: some View {
+        TabView(selection: $tab) {
+            ImportView(incomingFile: $incomingFile, connection: connection, printDefaults: printDefaults) { job, options, assignments in
+                pendingJob = job
+                pendingOptions = options
+                pendingAssignments = assignments.filter { $0.value >= 0 && job.usedFilaments.contains($0.key) }
+                pendingUseAMS = !pendingAssignments.isEmpty
+                tab = .printer
+            }
+                .tabItem { Label(L("Projecten"), systemImage: "square.stack.3d.up") }
+                .tag(Tab.projects)
+            PrinterView(job: $pendingJob, connection: connection, printOptions: $pendingOptions,
+                        printDefaults: $printDefaults, assignments: $pendingAssignments, useAMS: $pendingUseAMS,
+                        isActiveTab: tab == .printer)
+                .tabItem {
+                    Label {
+                        Text(L("Printer"))
+                    } icon: {
+                        Image("PrinterTab")
+                    }
+                }
+                .tag(Tab.printer)
+        }
+        .tint(accent.tint)
+        .onOpenURL {
+            incomingFile = $0
+            tab = .projects
+        }
+    }
+}
+
+private struct ImportView: View {
+    @Binding var incomingFile: URL?
+    @ObservedObject var connection: PrinterConnection
+    let printDefaults: PrinterStartOptions
+    let prepareJob: (PrinterJob, PrinterStartOptions?, [Int: Int]) -> Void
+    @AppStorage("printerModel") private var pairedModel = ""
+    @State private var browsingSite: ModelSite?
+    @State private var geometryMachine: GeometryMachine?
+    @State private var geometryMaterials: [GeometryMaterial] = []
+    @State private var geometryMaterial: GeometryMaterial?
+    @State private var showImporter = false
+    @State private var project: PrintProject?
+    @State private var selectedPlate = ""
+    @State private var error: String?
+    @State private var importTask: Task<Void, Never>?
+    @State private var projectURL: URL?
+    @State private var generated: SliceOutput?
+    @State private var importedJob: PrinterJob?
+    @State private var slicing = false
+    @State private var placing = false
+    @State private var printOptions: PrinterStartOptions?
+    @State private var assignments: [Int: Int] = [:]
+    @State private var layouts: [String: (mode: ProjectPlacement, preview: ProjectPlateLayout)] = [:]
+
+    @State private var projectID = UUID()
+    @State private var renderedPlate: (id: String, preview: ProjectPlateRender)?
+    @State private var plateOutlines: [String: ProjectPlateLayout] = [:]
+    @State private var plateThumbnails: [String: PlateThumbnail] = [:]
+
+    private struct PlateRequest: Hashable {
+        let projectID: UUID
+        let plateID: String
+    }
+
+    private var geometryProfile: GeometrySliceProfile? {
+        guard project?.requiresGeometryProfile == true, let geometryMachine, let geometryMaterial else { return nil }
+        return GeometrySliceProfile(machine: geometryMachine, material: geometryMaterial)
+    }
+
+    private static let previewProfile: GeometrySliceProfile? = {
+        let machines = GeometryMachine.all
+        let preferred = machines.first { $0.name == "Bambu Lab A1 0.4 nozzle" }
+        for machine in [preferred].compactMap({ $0 }) + machines {
+            if let material = GeometryMaterial.choices(for: machine).first {
+                return GeometrySliceProfile(machine: machine, material: material)
+            }
+        }
+        return nil
+    }()
+
+    private var canPlace: Bool {
+        project?.requiresGeometryProfile != true || geometryProfile != nil
+    }
+
+    private var canSlice: Bool {
+        guard canPlace, layouts[selectedPlate]?.preview.fits != false else { return false }
+        if project?.requiresGeometryProfile == true {
+            return renderedPlate?.id == selectedPlate && renderedPlate?.preview.layout.fits == true
+        }
+        return true
+    }
+
+    private var busy: Bool { slicing || placing || importTask != nil }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if importTask != nil {
+                    Section {
+                        ProgressView(L("Model importeren…"))
+                        Button(L("Annuleer import"), role: .cancel, action: cancelImport)
+                    }
+                }
+                if project == nil && importedJob == nil && importTask == nil {
+                    Section {
+                        VStack(alignment: .leading, spacing: 16) {
+                            Image(systemName: "square.stack.3d.up")
+                                .font(.system(size: 44, weight: .light))
+                                .foregroundStyle(.tint)
+                                .accessibilityHidden(true)
+                            Text(L("Open een printproject"))
+                                .font(.title2.bold())
+                            Text(L("Open een 3MF-, STL-, OBJ-, STEP-, AMF- of PLY-bestand."))
+                                .foregroundStyle(.secondary)
+                            Button(L("Importeer model"), systemImage: "folder") { showImporter = true }
+                                .buttonStyle(PrintLANPrimaryButton())
+                        }
+                        .padding(.vertical, 12)
+                    }
+                    Section(L("Zoek 3D-modellen")) {
+                        ForEach(ModelSite.allCases) { site in
+                            Button {
+                                browsingSite = site
+                            } label: {
+                                LabeledContent(site.rawValue) {
+                                    Image(systemName: "chevron.right")
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                        }
+                    }
+                }
+                if let error {
+                    Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                }
+                if let importedJob {
+                    Section {
+                        Label(importedJob.name, systemImage: "shippingbox")
+                            .font(.headline)
+                        LabeledContent(L("Printerprofiel"), value: importedJob.model)
+                    }
+                    printOptionsSection
+                    filamentSection(types: importedJob.filamentTypes, indices: importedJob.usedFilaments)
+                    Section {
+                        Button(L("Naar printer"), systemImage: "printer") { sendToPrinter(importedJob) }
+                            .buttonStyle(PrintLANPrimaryButton())
+                            .disabled(busy)
+                    }
+                } else if let project {
+                    Section {
+                        Text(project.name).font(.headline)
+                        if let printerModel = project.printerModel {
+                            LabeledContent(L("Printerprofiel"), value: printerModel)
+                        }
+                    }
+                    if project.plates.count > 1 {
+                        platePicker(project)
+                    }
+                    if project.requiresGeometryProfile {
+                        placementSection(project)
+                        geometryProfileSection
+                    }
+                    printOptionsSection
+                    if !project.requiresGeometryProfile { placementSection(project) }
+                    if let job = generated?.job {
+                        filamentSection(types: job.filamentTypes, indices: job.usedFilaments)
+                    } else if let geometryProfile {
+                        filamentSection(types: [geometryProfile.material.type], indices: [0])
+                    } else if !project.requiresGeometryProfile {
+                        filamentSection(types: project.filamentTypes, indices: Array(project.filamentTypes.indices))
+                    }
+                    Section {
+                        if slicing {
+                            ProgressView(L("Bouwplaat slicen…"))
+                        } else if let generated {
+                            if let job = generated.job {
+                                Button(L("Naar printer"), systemImage: "printer") { sendToPrinter(job) }
+                                    .buttonStyle(PrintLANPrimaryButton())
+                                    .disabled(busy)
+                                ShareLink(item: job.file) { Label(L("Exporteer printpakket"), systemImage: "square.and.arrow.up") }
+                            }
+                            ShareLink(item: generated.gcode) {
+                                Label(L("Exporteer G-code"), systemImage: "square.and.arrow.up")
+                            }
+                            if let message = generated.packageError {
+                                Text(message).foregroundStyle(.secondary)
+                            }
+                        } else if OrcaBridge.isAvailable {
+                            Button(L("Slice bouwplaat"), systemImage: "square.stack.3d.up", action: slice)
+                                .buttonStyle(PrintLANPrimaryButton())
+                                .disabled(busy || !canSlice)
+                        } else {
+                            Text(L("Deze build bevat de Orca-engine nog niet."))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(PrintLANTheme.canvas)
+            .navigationTitle(L("Projecten"))
+            .toolbar {
+                if project != nil || importedJob != nil || importTask != nil {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(L("Terug naar import"), systemImage: "chevron.left", action: closeProject)
+                    }
+                }
+                if project != nil || importedJob != nil {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(L("Importeer model"), systemImage: "plus") {
+                            showImporter = true
+                        }
+                        .disabled(busy)
+                    }
+                }
+            }
+            .fileImporter(isPresented: $showImporter, allowedContentTypes: ModelFiles.contentTypes) { result in
+                switch result {
+                case .success(let url): incomingFile = url
+                case .failure(let failure): error = L(failure.localizedDescription)
+                }
+            }
+            .navigationDestination(item: $browsingSite) { site in
+                ModelBrowser(site: site) { incomingFile = $0 }
+            }
+            .onChange(of: incomingFile, initial: true) { _, _ in
+                consumeIncomingFile()
+            }
+            .task(id: PlateRequest(projectID: projectID, plateID: selectedPlate)) {
+                await loadPlatePreview()
+            }
+            .task(id: projectID) {
+                await loadPlateThumbnails()
+            }
+            .onChange(of: busy) { _, active in
+                if !active { consumeIncomingFile() }
+            }
+            .onChange(of: connection.endpoint?.serial) { _, _ in
+                assignments.removeAll()
+            }
+        }
+    }
+
+    private var geometryProfileSection: some View {
+        Section(L("Sliceprofiel")) {
+            Picker(L("Printer en nozzle"), selection: Binding(
+                get: { geometryMachine?.id ?? "" },
+                set: { id in
+                    selectGeometryMachine(GeometryMachine.all.first { $0.id == id })
+                    invalidateGeometryLayout()
+                }
+            )) {
+                Text(L("Kies printer en nozzle")).tag("")
+                ForEach(GeometryMachine.all) { machine in
+                    Text(machine.title).tag(machine.id)
+                }
+            }
+            if let geometryMachine {
+                LabeledContent(L("Printprofiel"), value: geometryMachine.default_print_profile)
+                Picker(L("Filamentprofiel"), selection: Binding(
+                    get: { geometryMaterial?.id ?? "" },
+                    set: { id in
+                        geometryMaterial = geometryMaterials.first { $0.id == id }
+                        invalidateGeometryLayout()
+                    }
+                )) {
+                    if geometryMaterials.isEmpty { Text(L("Geen filamentprofiel gevonden")).tag("") }
+                    ForEach(geometryMaterials) { material in Text(material.title).tag(material.id) }
+                }
+            }
+        }
+        .disabled(busy)
+    }
+
+    private func selectGeometryMachine(_ machine: GeometryMachine?) {
+        geometryMachine = machine
+        geometryMaterials = machine.map(GeometryMaterial.choices) ?? []
+        geometryMaterial = geometryMaterials.first
+    }
+
+    private func invalidateGeometryLayout() {
+        projectID = UUID()
+        renderedPlate = nil
+        generated = nil
+        layouts = [:]
+        assignments = [:]
+        error = nil
+    }
+
+    private var printOptionsSection: some View {
+        Section(L("Printopties")) {
+            PrintStartOptionsFields(options: Binding(
+                get: { printOptions ?? printDefaults },
+                set: { printOptions = $0 == printDefaults ? nil : $0 }
+            ))
+            if printOptions != nil {
+                Button(L("Gebruik standaardinstellingen")) { printOptions = nil }
+            }
+        }
+    }
+
+    private func filamentSection(types: [String], indices: [Int]) -> some View {
+        Section(L("Filament en AMS")) {
+            if indices.isEmpty {
+                Text(L("Geen filamentprofielen gevonden.")).foregroundStyle(.secondary)
+            } else {
+                let slots = connection.status?.amsSlots ?? []
+                let allowsExternal = indices == [0]
+                if !slots.isEmpty || allowsExternal {
+                    ForEach(indices, id: \.self) { index in
+                        let material = types.indices.contains(index) ? types[index] : ""
+                        AMSAssignmentPicker(index: index, material: material, slots: slots, assignments: $assignments,
+                                            allowsExternal: allowsExternal)
+                    }
+                }
+                if slots.isEmpty {
+                    Text(L("Verbind je printer met AMS om slots te kiezen.")).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .disabled(busy)
+    }
+
+    private func platePicker(_ project: PrintProject) -> some View {
+        let palette = PlatePreviewPalette(filaments: project.filamentColors)
+        return Section(L("Kies een bouwplaat")) {
+            ForEach(project.plates) { plate in
+                Button {
+                    if selectedPlate != plate.id {
+                        selectedPlate = plate.id
+                        renderedPlate = nil
+                        generated = nil
+                        error = nil
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        Group {
+                            if let thumbnail = plateThumbnails[plate.id] {
+                                PlatePreview(data: nil, height: 90, thumbnail: thumbnail, palette: palette)
+                            } else if let outline = plateOutlines[plate.id] {
+                                PlateLayoutPreview(layout: outline, palette: palette, compact: true)
+                            } else {
+                                PlatePreview(data: nil, height: 90, palette: palette)
+                            }
+                        }
+                        .frame(width: 108)
+                        .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(plate.name).font(.subheadline.weight(.semibold))
+                            Text(plate.partNames.joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: selectedPlate == plate.id ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(selectedPlate == plate.id ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selectedPlate == plate.id ? .isSelected : [])
+                .disabled(busy)
+            }
+        }
+    }
+
+    private func loadPlateThumbnails() async {
+        guard let project, !project.requiresGeometryProfile, project.plates.count > 1, let projectURL else { return }
+        let request = projectID
+        let palette = PlatePreviewPalette(filaments: project.filamentColors)
+        for plate in project.plates {
+            guard !Task.isCancelled, request == projectID else { return }
+            if plateThumbnails[plate.id] != nil { continue }
+            let embedded = PlateThumbnail.load(project.previews[plate.id], forPicker: true)
+            if let embedded { plateThumbnails[plate.id] = embedded }
+            guard OrcaBridge.isAvailable, embedded?.needsMesh != false else { continue }
+
+            let existing = renderedPlate
+            let preview: ProjectPlateRender?
+            if existing?.id == plate.id, layouts[plate.id] == nil {
+                preview = existing?.preview
+            } else {
+                preview = try? await Self.loadPreview(projectURL, index: plate.engineIndex, mode: .original)
+            }
+            guard !Task.isCancelled, request == projectID else { return }
+            if let preview, let image = PlateThumbnail.render(preview, palette: palette) {
+                plateThumbnails[plate.id] = image
+            } else if embedded == nil {
+                plateOutlines[plate.id] = preview?.layout
+            }
+        }
+    }
+
+    private func loadPlatePreview() async {
+        guard OrcaBridge.isAvailable, let project, let projectURL,
+              let plate = project.plates.first(where: { $0.id == selectedPlate })
+        else { return }
+        let requestID = projectID
+        let mode = layouts[plate.id]?.mode.bridge ?? .original
+        let profile = geometryProfile ?? (project.requiresGeometryProfile ? Self.previewProfile : nil)
+        if project.requiresGeometryProfile, profile == nil { return }
+        do {
+            let preview = try await Self.loadPreview(projectURL, index: plate.engineIndex, mode: mode,
+                                                     geometryProfile: profile)
+            guard !Task.isCancelled, !placing, projectID == requestID, selectedPlate == plate.id,
+                  mode == (layouts[plate.id]?.mode.bridge ?? .original) else { return }
+            renderedPlate = (plate.id, preview)
+            if mode == .original, project.previews[plate.id] == nil {
+                plateOutlines[plate.id] = preview.layout
+            }
+        } catch {
+            guard !Task.isCancelled, !placing, projectID == requestID, selectedPlate == plate.id else { return }
+            self.error = L(error.localizedDescription)
+        }
+    }
+
+    nonisolated private static func loadPreview(
+        _ projectURL: URL, index: Int, mode: OrcaPlacementMode, geometryProfile: GeometrySliceProfile? = nil,
+        includeMesh: Bool = true
+    ) async throws -> ProjectPlateRender {
+        guard let profiles = Bundle.main.resourceURL?.appendingPathComponent("OrcaProfiles")
+        else { throw CocoaError(.fileNoSuchFile) }
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let data = FileManager.default.temporaryDirectory.appendingPathComponent("PrintLANPreview", isDirectory: true)
+            try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+            return try Self.renderPlate(projectURL, index: index, mode: mode, geometryProfile: geometryProfile,
+                                        includeMesh: includeMesh, resources: profiles, data: data)
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+
+    nonisolated private static func renderPlate(
+        _ projectURL: URL, index: Int, mode: OrcaPlacementMode, geometryProfile: GeometrySliceProfile?,
+        includeMesh: Bool = true, resources: URL, data: URL
+    ) throws -> ProjectPlateRender {
+        let accessing = projectURL.startAccessingSecurityScopedResource()
+        defer { if accessing { projectURL.stopAccessingSecurityScopedResource() } }
+        let preview = try OrcaBridge.preview(project: projectURL, plateIndex: index, geometryProfile: geometryProfile?.bridge,
+                                             placement: mode, includeMesh: includeMesh, resources: resources, data: data)
+        let layout = try JSONDecoder().decode(ProjectPlateLayout.self, from: preview.layoutJSON)
+        return ProjectPlateRender(layout: layout, positions: preview.positions, normals: preview.normals)
+    }
+
+    private func placementSection(_ project: PrintProject) -> some View {
+        let palette = PlatePreviewPalette(filaments: project.filamentColors,
+                                         assignments: assignments, slots: connection.status?.amsSlots ?? [])
+        return Section(L("Onderdelen op de bouwplaat")) {
+            if let renderedPlate, renderedPlate.id == selectedPlate {
+                ProjectSpatialPreview(preview: renderedPlate.preview, palette: palette)
+                    .id(renderedPlate.preview.id)
+            } else if project.requiresGeometryProfile, OrcaBridge.isAvailable, Self.previewProfile != nil, error == nil {
+                ProgressView(L("3D-weergave laden…"))
+            } else if let saved = layouts[selectedPlate] {
+                PlateLayoutPreview(layout: saved.preview, palette: palette)
+            } else {
+                PlatePreview(data: project.previews[selectedPlate],
+                             palette: PlatePreviewPalette(filaments: project.filamentColors))
+            }
+            if !canPlace {
+                Text(L("Voorbeeldplaat. Kies een printer en filament voor plaatsing en slicing."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let saved = layouts[selectedPlate] {
+                Label(
+                    L(saved.preview.fits ? "Deze indeling wordt gebruikt bij het slicen." : "De onderdelen passen niet samen op de bouwplaat."),
+                    systemImage: saved.preview.fits ? "checkmark.circle" : "exclamationmark.triangle"
+                )
+                .font(.subheadline)
+                .foregroundStyle(saved.preview.fits ? Color.secondary : Color.red)
+            } else if renderedPlate?.preview.layout.fits == false, project.requiresGeometryProfile {
+                Label(L("De onderdelen passen niet samen op de bouwplaat."), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.red)
+            } else {
+                Text(L(project.requiresGeometryProfile ? "Model op de gekozen bouwplaat" : "Oorspronkelijke indeling uit het 3MF-bestand"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if placing {
+                ProgressView(L("Onderdelen plaatsen…"))
+            }
+            if canPlace && OrcaBridge.isAvailable {
+                ForEach(ProjectPlacement.allCases) { mode in
+                    Button { place(mode) } label: {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: mode.icon)
+                                .foregroundStyle(.tint)
+                                .frame(width: 22)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(L(mode.title)).font(.subheadline.weight(.semibold))
+                                Text(L(mode.description)).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 4)
+                            if layouts[selectedPlate]?.mode == mode {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .padding(.vertical, 3)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(layouts[selectedPlate]?.mode == mode ? .isSelected : [])
+                    .disabled(busy)
+                }
+                if layouts[selectedPlate] != nil {
+                    Button(L("Herstel oorspronkelijke plaatsing"), systemImage: "arrow.uturn.backward") {
+                        layouts[selectedPlate] = nil
+                        renderedPlate = nil
+                        projectID = UUID()
+                        generated = nil
+                        error = nil
+                    }
+                    .disabled(busy)
+                }
+            }
+        }
+    }
+
+    private func cancelImport() {
+        importTask?.cancel()
+        importTask = nil
+        error = nil
+    }
+
+    private func closeProject() {
+        cancelImport()
+        projectID = UUID()
+        renderedPlate = nil
+        incomingFile = nil
+        project = nil
+        importedJob = nil
+        projectURL = nil
+        selectedPlate = ""
+        generated = nil
+        error = nil
+        resetProjectOptions()
+    }
+
+    private func resetProjectOptions() {
+        printOptions = nil
+        assignments = [:]
+        layouts = [:]
+        plateOutlines = [:]
+        plateThumbnails = [:]
+        selectGeometryMachine(nil)
+    }
+
+    private func sendToPrinter(_ job: PrinterJob) {
+        prepareJob(job, printOptions, assignments)
+    }
+
+    private func place(_ mode: ProjectPlacement) {
+        guard !busy, canPlace, let projectURL,
+              let plate = project?.plates.first(where: { $0.id == selectedPlate }),
+              let profiles = Bundle.main.resourceURL?.appendingPathComponent("OrcaProfiles")
+        else { return }
+        let requestID = projectID
+        let profile = geometryProfile
+        placing = true
+        error = nil
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result {
+                    let engine = try Self.prepareEngine(profiles: profiles)
+                    return try Self.renderPlate(projectURL, index: plate.engineIndex, mode: mode.bridge,
+                                                geometryProfile: profile, resources: engine.resources, data: engine.data)
+                }
+            }.value
+            placing = false
+            guard requestID == projectID else { return }
+            switch result {
+            case .success(let preview):
+                layouts[plate.id] = (mode, preview.layout)
+                renderedPlate = (plate.id, preview)
+                generated = nil
+            case .failure(let failure):
+                error = L(failure.localizedDescription)
+            }
+        }
+    }
+
+    private func consumeIncomingFile() {
+        guard !busy, let url = incomingFile else { return }
+        incomingFile = nil
+        open(url)
+    }
+
+    private func open(_ url: URL) {
+        guard !slicing, !placing else { return }
+        importTask?.cancel()
+        error = nil
+        importTask = Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try Self.importFile(url) }
+            }.value
+            guard !Task.isCancelled else {
+                if case .success(.job(let job)) = result { try? FileManager.default.removeItem(at: job.file) }
+                return
+            }
+            importTask = nil
+            switch result {
+            case .success(.project(let imported)):
+                resetProjectOptions()
+                projectID = UUID()
+                renderedPlate = nil
+                selectedPlate = imported.plates.first?.id ?? ""
+                project = imported
+                if imported.requiresGeometryProfile {
+                    selectGeometryMachine(GeometryMachine.all.first { $0.printer_model == pairedModel && $0.nozzle_diameter.allSatisfy { $0 == "0.4" } })
+                }
+                projectURL = url
+                generated = nil
+                importedJob = nil
+            case .success(.job(let job)):
+                resetProjectOptions()
+                projectID = UUID()
+                renderedPlate = nil
+                importedJob = job
+                project = nil
+                projectURL = nil
+                generated = nil
+            case .failure(let failure):
+                error = L(failure.localizedDescription)
+            }
+        }
+    }
+
+    private func slice() {
+        guard !busy, canSlice,
+              let projectURL, let project,
+              let plate = project.plates.first(where: { $0.id == selectedPlate }),
+              let profiles = Bundle.main.resourceURL?.appendingPathComponent("OrcaProfiles")
+        else { return }
+
+        let placement = layouts[selectedPlate]?.mode.bridge ?? .original
+        let profile = geometryProfile
+        let requestID = projectID
+        slicing = true
+        error = nil
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result {
+                    try Self.slice(projectURL, plateIndex: plate.engineIndex, placement: placement,
+                                   geometryProfile: profile, profiles: profiles, name: plate.name,
+                                   producePackage: profile != nil || project.printerModel?.hasPrefix("Bambu Lab ") == true)
+                }
+            }.value
+            slicing = false
+            guard requestID == projectID else {
+                if case .success(let output) = result {
+                    try? FileManager.default.removeItem(at: output.gcode)
+                    if let file = output.job?.file { try? FileManager.default.removeItem(at: file) }
+                }
+                return
+            }
+            switch result {
+            case .success(let output): generated = output
+            case .failure(let failure): error = L(failure.localizedDescription)
+            }
+        }
+    }
+
+    private enum ImportedFile { case project(PrintProject), job(PrinterJob) }
+
+    private struct SliceOutput {
+        let gcode: URL
+        let job: PrinterJob?
+        let packageError: String?
+    }
+
+    nonisolated private static func importFile(_ url: URL) throws -> ImportedFile {
+        if !url.lastPathComponent.lowercased().hasSuffix(".gcode.3mf") {
+            return .project(try PrintProject(url: url))
+        }
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        let files = FileManager.default
+        let cache = try files.url(for: .cachesDirectory, in: .userDomainMask,
+                                  appropriateFor: nil, create: true)
+        let copy = cache.appendingPathComponent("PrintLAN-\(UUID().uuidString).gcode.3mf")
+        try files.copyItem(at: url, to: copy)
+        do {
+            return .job(try PrinterJob(file: copy, name: url.deletingPathExtension().deletingPathExtension().lastPathComponent))
+        } catch {
+            try? files.removeItem(at: copy)
+            throw error
+        }
+    }
+
+    nonisolated private static func prepareEngine(profiles: URL) throws -> (work: URL, resources: URL, data: URL) {
+        let files = FileManager.default
+        let work = try files.url(for: .cachesDirectory, in: .userDomainMask,
+                                 appropriateFor: nil, create: true)
+            .appendingPathComponent("OrcaSlicer", isDirectory: true)
+        let data = work.appendingPathComponent("Data", isDirectory: true)
+        let resources = work.appendingPathComponent("Resources", isDirectory: true)
+        try files.createDirectory(at: data, withIntermediateDirectories: true)
+        if files.fileExists(atPath: resources.path) {
+            try files.removeItem(at: resources)
+        }
+        try files.copyItem(at: profiles, to: resources)
+
+        return (work, resources, data)
+    }
+
+    nonisolated private static func slice(
+        _ projectURL: URL, plateIndex: Int, placement: OrcaPlacementMode, geometryProfile: GeometrySliceProfile?,
+        profiles: URL, name: String, producePackage: Bool
+    ) throws -> SliceOutput {
+        let accessing = projectURL.startAccessingSecurityScopedResource()
+        defer { if accessing { projectURL.stopAccessingSecurityScopedResource() } }
+        let files = FileManager.default
+        let (work, resources, data) = try prepareEngine(profiles: profiles)
+        let output = work.appendingPathComponent("Bouwplaat-\(plateIndex + 1)-\(UUID().uuidString).gcode")
+        let package = producePackage ? output.appendingPathExtension("3mf") : nil
+        var packagingFailure: String?
+        do {
+            try OrcaBridge.slice(project: projectURL, plateIndex: plateIndex, geometryProfile: geometryProfile?.bridge,
+                                 placement: placement, resources: resources,
+                                 data: data, output: output, package: package)
+        } catch {
+            guard files.fileExists(atPath: output.path), package != nil else { throw error }
+            packagingFailure = L(error.localizedDescription)
+        }
+        let size = try output.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size > 0 else { throw CocoaError(.fileReadCorruptFile) }
+        guard let package, packagingFailure == nil else {
+            if let package { try? files.removeItem(at: package) }
+            return SliceOutput(gcode: output, job: nil, packageError: packagingFailure)
+        }
+        do {
+            return SliceOutput(gcode: output, job: try PrinterJob(file: package, name: name), packageError: nil)
+        } catch {
+            try? files.removeItem(at: package)
+            return SliceOutput(gcode: output, job: nil, packageError: L(error.localizedDescription))
+        }
+    }
+}
+
+
+struct PrintStartOptionsFields: View {
+    @Binding var options: PrinterStartOptions
+
+    var body: some View {
+        Toggle(L("Bouwplaat nivelleren"), isOn: $options.bedLeveling)
+        Toggle(L("Flowkalibratie"), isOn: $options.flowCalibration)
+        Toggle(L("Trillingskalibratie"), isOn: $options.vibrationCalibration)
+        Toggle(L("Laaginspectie"), isOn: $options.layerInspection)
+        Toggle("Timelapse", isOn: $options.timelapse)
+    }
+}
+
+private enum ProjectPlacement: CaseIterable, Identifiable {
+    case automatic, fitOnBed, optimized
+
+    var id: Self { self }
+
+    var bridge: OrcaPlacementMode {
+        switch self {
+        case .automatic: .automatic
+        case .fitOnBed: .fitOnBed
+        case .optimized: .optimized
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .automatic: "Automatisch plaatsen"
+        case .fitOnBed: "Zorg dat alles op het bed ligt"
+        case .optimized: "Optimaal verdelen"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .automatic: "Rangschik de onderdelen zonder ze te draaien."
+        case .fitOnBed: "Behoud de indeling waar het past en leg de onderdelen vlak op het bed."
+        case .optimized: "Draai onderdelen waar nodig om ze dichter bij elkaar te plaatsen."
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .automatic: "wand.and.stars"
+        case .fitOnBed: "arrow.down.to.line"
+        case .optimized: "square.grid.2x2"
+        }
+    }
+}
+
+private struct ProjectPlateLayout: Decodable, Sendable {
+    let bed: [[Double]]
+    let excluded: [[[Double]]]
+    let objects: [[[Double]]]
+    let fits: Bool
+    let plateFilaments: [Int]
+    let meshFilaments: [Int]
+}
+
+private struct PlatePreviewPalette: Equatable {
+    private let colors: [Int: UInt32]
+
+    init(filaments: [String], assignments: [Int: Int] = [:], slots: [PrinterAMSSlot] = []) {
+        var colors: [Int: UInt32] = [:]
+        for (index, color) in filaments.enumerated() {
+            colors[index] = Self.rgb(color)
+        }
+        for (index, slotID) in assignments {
+            if let hex = slots.first(where: { $0.id == slotID })?.color, let rgb = Self.rgb(hex) {
+                colors[index] = rgb
+            }
+        }
+        self.colors = colors
+    }
+
+    private static func rgb(_ hex: String) -> UInt32? {
+        let hex = hex.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "#")))
+        guard hex.count == 6 || hex.count == 8 else { return nil }
+        return UInt32(hex.prefix(6), radix: 16)
+    }
+
+    func color(for filament: Int) -> UIColor {
+        guard let rgb = colors[filament] else {
+            return UIColor(red: 0.32, green: 0.65, blue: 0.81, alpha: 1)
+        }
+        return UIColor(red: CGFloat((rgb >> 16) & 255) / 255,
+                       green: CGFloat((rgb >> 8) & 255) / 255,
+                       blue: CGFloat(rgb & 255) / 255, alpha: 1)
+    }
+
+    func backdrop(for filaments: [Int] = [], lightGray: CGFloat = 0.92) -> CGFloat? {
+        let indices = filaments.isEmpty ? Array(colors.keys) : filaments
+        let luminances = Set(indices).compactMap { colors[$0] }.map { rgb in
+            0.2126 * Self.linear(Double((rgb >> 16) & 255) / 255)
+                + 0.7152 * Self.linear(Double((rgb >> 8) & 255) / 255)
+                + 0.0722 * Self.linear(Double(rgb & 255) / 255)
+        }
+        return Self.contrastingGray(for: luminances, lightGray: lightGray)
+    }
+
+    static func contrastingGray(for luminances: [Double], lightGray: CGFloat = 0.92) -> CGFloat? {
+        guard !luminances.isEmpty else { return nil }
+        func minimumContrast(_ gray: CGFloat) -> Double {
+            let light = Self.linear(Double(gray))
+            return luminances.map { (max(light, $0) + 0.05) / (min(light, $0) + 0.05) }.min() ?? 1
+        }
+        return [CGFloat(0.13), 0.48, lightGray].max { minimumContrast($0) < minimumContrast($1) }
+    }
+
+    static func linear(_ channel: Double) -> Double {
+        channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+    }
+}
+
+private struct ProjectPlateRender: Sendable {
+    let id = UUID()
+    let layout: ProjectPlateLayout
+    let positions: [Data]
+    let normals: [Data]
+
+    func meshNodes(palette: PlatePreviewPalette) -> [SCNNode] {
+        zip(positions, normals).enumerated().compactMap { index, mesh in
+            let (positions, normals) = mesh
+            let count = positions.count / (3 * MemoryLayout<Float>.size)
+            guard count > 0, normals.count == positions.count else { return nil }
+            let filament = layout.meshFilaments.indices.contains(index) ? layout.meshFilaments[index] : 0
+            let stride = 3 * MemoryLayout<Float>.size
+            let vertices = SCNGeometrySource(data: positions, semantic: .vertex, vectorCount: count,
+                                             usesFloatComponents: true, componentsPerVector: 3,
+                                             bytesPerComponent: MemoryLayout<Float>.size, dataOffset: 0, dataStride: stride)
+            let faces = SCNGeometrySource(data: normals, semantic: .normal, vectorCount: count,
+                                          usesFloatComponents: true, componentsPerVector: 3,
+                                          bytesPerComponent: MemoryLayout<Float>.size, dataOffset: 0, dataStride: stride)
+            let indices = SCNGeometryElement(data: nil, primitiveType: .triangles,
+                                             primitiveCount: count / 3, bytesPerIndex: 4)
+            let geometry = SCNGeometry(sources: [vertices, faces], elements: [indices])
+            let material = SCNMaterial()
+            material.diffuse.contents = palette.color(for: filament)
+            geometry.materials = [material]
+            return SCNNode(geometry: geometry)
+        }
+    }
+}
+
+private struct ProjectSpatialPreview: View {
+    let preview: ProjectPlateRender
+    let palette: PlatePreviewPalette
+    @State private var topView = false
+    @State private var scene: SCNScene?
+    @State private var camera: SCNNode?
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let scene, let camera, !topView {
+                SceneView(scene: scene, pointOfView: camera, options: [.allowsCameraControl, .autoenablesDefaultLighting],
+                          antialiasingMode: .multisampling4X)
+                    .frame(height: 280)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .accessibilityLabel(L("Driedimensionale bouwplaat"))
+                    .accessibilityHint(L("Sleep om te draaien en knijp om te zoomen."))
+            } else {
+                PlateLayoutPreview(layout: preview.layout, palette: palette)
+            }
+            if scene != nil {
+                Button(topView ? L("3D-weergave") : L("Bovenaanzicht"),
+                       systemImage: topView ? "cube" : "viewfinder") {
+                    topView.toggle()
+                }
+                .buttonStyle(.bordered)
+            } else if preview.positions.isEmpty {
+                Text(L("3D-weergave is niet beschikbaar voor deze bouwplaat."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .onChange(of: palette, initial: true) { _, _ in
+            if !preview.positions.isEmpty { buildScene() }
+        }
+    }
+
+    private func buildScene() {
+        let points = preview.layout.bed.filter { $0.count == 2 }
+            .map { CGPoint(x: $0[0], y: $0[1]) }
+        guard let first = points.first, points.count >= 3 else { return }
+        let outline = UIBezierPath()
+        outline.move(to: first)
+        for point in points.dropFirst() { outline.addLine(to: point) }
+        outline.close()
+        let bounds = outline.bounds
+        let span = max(bounds.width, bounds.height)
+        guard span.isFinite, span > 0 else { return }
+
+        let scene = SCNScene()
+        let backdrop = palette.backdrop(for: preview.layout.plateFilaments) ?? 0.13
+        scene.background.contents = UIColor(white: backdrop, alpha: 1)
+        let model = SCNNode()
+        // The printer's Z axis is SceneKit's vertical Y axis.
+        model.eulerAngles.x = -.pi / 2
+        scene.rootNode.addChildNode(model)
+
+        let bedDepth: CGFloat = 3
+        let bed = SCNShape(path: outline, extrusionDepth: bedDepth)
+        bed.chamferMode = .both
+        bed.chamferRadius = 1
+
+        let surface = SCNMaterial()
+        surface.lightingModel = .constant
+        surface.diffuse.contents = UIColor(white: backdrop > 0.7 ? 0.78 : backdrop + 0.12, alpha: 1)
+
+        let edge = SCNMaterial()
+        edge.lightingModel = .constant
+        edge.diffuse.contents = UIColor(white: backdrop < 0.4 ? 0.53 : 0.27, alpha: 1)
+        // The faces, side wall, and both bevels follow SceneKit's geometry element order.
+        bed.materials = [surface, surface, edge, edge, edge]
+
+        let bedNode = SCNNode(geometry: bed)
+        bedNode.position.z = -Float(bedDepth / 2) - 0.1
+        model.addChildNode(bedNode)
+
+        var minExtent = SCNVector3(Float(bounds.minX), Float(bounds.minY), 0)
+        var maxExtent = SCNVector3(Float(bounds.maxX), Float(bounds.maxY), 0)
+        for node in preview.meshNodes(palette: palette) {
+            let (low, high) = node.boundingBox
+            minExtent = SCNVector3(min(minExtent.x, low.x), min(minExtent.y, low.y), min(minExtent.z, low.z))
+            maxExtent = SCNVector3(max(maxExtent.x, high.x), max(maxExtent.y, high.y), max(maxExtent.z, high.z))
+            model.addChildNode(node)
+        }
+
+        let center = SCNVector3((minExtent.x + maxExtent.x) / 2, (minExtent.z + maxExtent.z) / 2,
+                                -(minExtent.y + maxExtent.y) / 2)
+        let size = max(maxExtent.x - minExtent.x, maxExtent.y - minExtent.y, maxExtent.z - minExtent.z)
+        let camera = SCNNode()
+        camera.camera = SCNCamera()
+        camera.camera?.zFar = Double(size) * 20
+        camera.position = SCNVector3(center.x + size, center.y + size * 0.9, center.z + size * 1.3)
+        camera.look(at: center)
+        scene.rootNode.addChildNode(camera)
+        self.camera = camera
+        self.scene = scene
+    }
+}
+
+private struct PlateLayoutPreview: View {
+    let layout: ProjectPlateLayout
+    let palette: PlatePreviewPalette
+    var compact = false
+
+    var body: some View {
+        VStack(spacing: 4) {
+            drawing
+                .frame(height: compact ? 90 : 250)
+                .clipped()
+                .accessibilityLabel(L("Bovenaanzicht bouwplaat"))
+            if !compact {
+                Label(L("Voorkant"), systemImage: "chevron.up")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 4)
+            }
+        }
+    }
+
+    private var drawing: some View {
+        Canvas { context, size in
+            let xs = layout.bed.compactMap { $0.first }
+            let ys = layout.bed.compactMap { $0.count == 2 ? $0[1] : nil }
+            guard let minX = xs.min(), let maxX = xs.max(), maxX > minX,
+                  let minY = ys.min(), let maxY = ys.max(), maxY > minY else { return }
+            let inset: CGFloat = compact ? 8 : 20
+            let scale = min((size.width - inset) / (maxX - minX), (size.height - inset) / (maxY - minY))
+            guard scale > 0 else { return }
+
+            func outline(_ points: [[Double]]) -> Path {
+                let coordinates = points.compactMap { point -> CGPoint? in
+                    guard point.count == 2 else { return nil }
+                    return CGPoint(x: size.width / 2 + (point[0] - (minX + maxX) / 2) * scale,
+                                   y: size.height / 2 - (point[1] - (minY + maxY) / 2) * scale)
+                }
+                guard let first = coordinates.first else { return Path() }
+                return Path { path in
+                    path.move(to: first)
+                    path.addLines(Array(coordinates.dropFirst()))
+                    path.closeSubpath()
+                }
+            }
+
+            let bed = outline(layout.bed)
+            let backdrop = palette.backdrop(for: layout.plateFilaments) ?? 0.13
+            let edge: Color = backdrop > 0.6 ? .black : .white
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(white: backdrop)))
+            context.stroke(bed, with: .color(edge.opacity(0.55)))
+            for zone in layout.excluded {
+                context.fill(outline(zone), with: .color(.red.opacity(0.24)))
+            }
+            let filament = layout.plateFilaments.first ?? 0
+            let isSingleFilament = Set(layout.plateFilaments).count <= 1
+            let tint = isSingleFilament ? Color(uiColor: palette.color(for: filament)) : edge
+            for object in layout.objects {
+                let shape = outline(object)
+                context.fill(shape, with: .color(tint.opacity(0.85)))
+                context.stroke(shape, with: .color(layout.fits ? edge.opacity(0.55) : .red), lineWidth: 1.2)
+            }
+        }
+    }
+}
+
+enum PrintLANAccent: String, CaseIterable, Identifiable {
+    case iceBlue, mint, lavender, silver, orange
+
+    var id: String { rawValue }
+
+    var name: String {
+        switch self {
+        case .iceBlue: L("IJsblauw")
+        case .mint: L("Mint")
+        case .lavender: L("Lavendel")
+        case .silver: L("Zilver")
+        case .orange: L("Oranje")
+        }
+    }
+
+    var rgb: (red: UInt8, green: UInt8, blue: UInt8) {
+        switch self {
+        case .iceBlue: (112, 191, 255)
+        case .mint: (89, 217, 192)
+        case .lavender: (183, 161, 255)
+        case .silver: (210, 216, 224)
+        case .orange: (255, 135, 43)
+        }
+    }
+
+    var fill: Color {
+        let color = rgb
+        return Color(red: Double(color.red) / 255, green: Double(color.green) / 255,
+                     blue: Double(color.blue) / 255)
+    }
+
+    var tint: Color {
+        let light: UIColor
+        switch self {
+        case .iceBlue: light = UIColor(red: 0.10, green: 0.35, blue: 0.58, alpha: 1)
+        case .mint: light = UIColor(red: 0.04, green: 0.40, blue: 0.32, alpha: 1)
+        case .lavender: light = UIColor(red: 0.36, green: 0.25, blue: 0.62, alpha: 1)
+        case .silver: light = UIColor(red: 0.32, green: 0.36, blue: 0.41, alpha: 1)
+        case .orange: light = UIColor(red: 0.60, green: 0.22, blue: 0.04, alpha: 1)
+        }
+        let dark = UIColor(fill)
+        return Color(uiColor: UIColor { traits in traits.userInterfaceStyle == .dark ? dark : light })
+    }
+}
+
+private struct PrintLANAccentKey: EnvironmentKey {
+    static let defaultValue = PrintLANAccent.iceBlue
+}
+
+extension EnvironmentValues {
+    var printLANAccent: PrintLANAccent {
+        get { self[PrintLANAccentKey.self] }
+        set { self[PrintLANAccentKey.self] = newValue }
+    }
+}
+
+enum PrintLANTheme {
+    static let actionText = Color(white: 0.10)
+    static let canvas = adaptive(light: UIColor(white: 0.97, alpha: 1),
+                                 dark: UIColor(white: 0.095, alpha: 1))
+    static let surface = adaptive(light: UIColor(white: 0.92, alpha: 1),
+                                   dark: UIColor(white: 0.16, alpha: 1))
+    static let status = adaptive(light: UIColor(red: 0.25, green: 0.39, blue: 0.24, alpha: 1),
+                                  dark: UIColor(red: 0.66, green: 0.78, blue: 0.58, alpha: 1))
+
+    private static func adaptive(light: UIColor, dark: UIColor) -> Color {
+        Color(uiColor: UIColor { traits in traits.userInterfaceStyle == .dark ? dark : light })
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func printLANGlassControls() -> some View {
+        if #available(iOS 26, *) {
+            self.buttonStyle(.glass)
+        } else {
+            self.buttonStyle(.bordered)
+        }
+    }
+
+    @ViewBuilder
+    func printLANGlassSurface<S: Shape>(in shape: S, interactive: Bool = false,
+                                      tint: Color? = nil, fallback: Color) -> some View {
+        if #available(iOS 26, *) {
+            self.glassEffect(.regular.tint(tint).interactive(interactive), in: shape)
+        } else {
+            self.background(fallback, in: shape)
+        }
+    }
+}
+
+struct PrintLANPrimaryButton: ButtonStyle {
+    @Environment(\.printLANAccent) private var accent
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.headline)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 3)
+            .foregroundStyle(PrintLANTheme.actionText)
+            .background(accent.fill.opacity(isEnabled ? (configuration.isPressed ? 0.76 : 1) : 0.45),
+                        in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+private struct PlateThumbnail {
+    let image: CGImage
+    let backdrop: CGFloat?
+    let needsMesh: Bool
+
+    static func load(_ data: Data?, forPicker: Bool = false) -> Self? {
+        guard let data, let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 480
+        ] as CFDictionary) else { return nil }
+        return prepare(image, forPicker: forPicker)
+    }
+
+    private static func prepare(_ image: CGImage, forPicker: Bool) -> Self {
+        let width = image.width
+        let height = image.height
+        let rgba = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: rgba),
+              let pixels = context.data?.assumingMemoryBound(to: UInt8.self)
+        else { return Self(image: image, backdrop: nil, needsMesh: true) }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        // An opaque thumbnail can have its own baked-in background. Leave its framing intact.
+        let corners = [0, width - 1, (height - 1) * width, width * height - 1]
+        guard corners.contains(where: { pixels[$0 * 4 + 3] < 32 }) else { return Self(image: image, backdrop: nil, needsMesh: true) }
+
+        let linear = (0...255).map { PlatePreviewPalette.linear(Double($0) / 255) }
+        var bins = [Int](repeating: 0, count: 100)
+        var count = 0
+        var left = width
+        var right = -1
+        var top = height
+        var bottom = -1
+        for y in 0..<height {
+            for x in 0..<width {
+                let offset = (y * width + x) * 4
+                let alpha = Int(pixels[offset + 3])
+                guard alpha >= 96 else { continue }
+                left = min(left, x)
+                right = max(right, x)
+                top = min(top, y)
+                bottom = max(bottom, y)
+                let red = linear[min(255, Int(pixels[offset]) * 255 / alpha)]
+                let green = linear[min(255, Int(pixels[offset + 1]) * 255 / alpha)]
+                let blue = linear[min(255, Int(pixels[offset + 2]) * 255 / alpha)]
+                let luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+                bins[min(99, Int(luminance * 100))] += 1
+                count += 1
+            }
+        }
+        guard count > 0 else { return Self(image: image, backdrop: nil, needsMesh: true) }
+
+        var cumulative = 0
+        let low = (count - 1) / 10
+        let high = (count - 1) * 9 / 10
+        let luminances = bins.enumerated().compactMap { bin, number -> Double? in
+            let first = cumulative
+            cumulative += number
+            guard number > 0, cumulative > low, first <= high else { return nil }
+            return (Double(bin) + 0.5) / 100
+        }
+        let backdrop = PlatePreviewPalette.contrastingGray(for: luminances, lightGray: forPicker ? 0.80 : 0.92)
+        guard forPicker else { return Self(image: image, backdrop: backdrop, needsMesh: false) }
+        let bounds = CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)
+        let needsMesh = max(bounds.width, bounds.height) < 120
+        // Avoid enlarging a tiny cluster to fill the whole tile while the mesh loads.
+        let margin = max(2, (120 - max(bounds.width, bounds.height)) / 2)
+        let crop = bounds.insetBy(dx: -margin, dy: -margin).integral
+            .intersection(CGRect(x: 0, y: 0, width: width, height: height))
+        return Self(image: context.makeImage()?.cropping(to: crop) ?? image,
+                    backdrop: backdrop, needsMesh: needsMesh)
+    }
+
+    private static let metalDevice = MTLCreateSystemDefaultDevice()
+
+    static func render(_ preview: ProjectPlateRender, palette: PlatePreviewPalette) -> Self? {
+        guard let metalDevice else { return nil }
+        let nodes = preview.meshNodes(palette: palette)
+        guard !nodes.isEmpty else { return nil }
+        let scene = SCNScene()
+        let gray = palette.backdrop(for: preview.layout.plateFilaments, lightGray: 0.80) ?? 0.13
+        scene.background.contents = UIColor(white: gray, alpha: 1)
+        let model = SCNNode()
+        scene.rootNode.addChildNode(model)
+        for node in nodes { model.addChildNode(node) }
+
+        let (low, high) = model.boundingBox
+        let span = max(high.x - low.x, (high.y - low.y) * 1.2)
+        guard span.isFinite, span > 0 else { return nil }
+        let camera = SCNNode()
+        camera.camera = SCNCamera()
+        camera.camera?.usesOrthographicProjection = true
+        camera.camera?.projectionDirection = .horizontal
+        camera.camera?.orthographicScale = Double(span) * 1.25
+        camera.camera?.zNear = 0.1
+        camera.camera?.zFar = Double(high.z - low.z + span) + 2
+        camera.position = SCNVector3((low.x + high.x) / 2, (low.y + high.y) / 2, high.z + span + 1)
+        scene.rootNode.addChildNode(camera)
+
+        let renderer = SCNRenderer(device: metalDevice, options: nil)
+        renderer.scene = scene
+        renderer.pointOfView = camera
+        renderer.autoenablesDefaultLighting = true
+        let snapshot = renderer.snapshot(atTime: 0, with: CGSize(width: 324, height: 270),
+                                         antialiasingMode: .multisampling4X)
+        guard let image = snapshot.cgImage else { return nil }
+        return Self(image: image, backdrop: gray, needsMesh: false)
+    }
+}
+
+private struct PlatePreview: View {
+    let data: Data?
+    var height: CGFloat = 180
+    var thumbnail: PlateThumbnail?
+    var palette = PlatePreviewPalette(filaments: [])
+
+    var body: some View {
+        let prepared = thumbnail ?? PlateThumbnail.load(data)
+        ZStack {
+            RoundedRectangle(cornerRadius: 14)
+                .fill(prepared.map { preview in
+                    Color(white: preview.backdrop ?? palette.backdrop() ?? 0.13)
+                } ?? PrintLANTheme.surface)
+            if let prepared {
+                Image(decorative: prepared.image, scale: 1)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(thumbnail == nil ? 5 : 8)
+            } else {
+                Image(systemName: "square.dashed")
+                    .font(.system(size: 42, weight: .light))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .accessibilityHidden(true)
+    }
+}

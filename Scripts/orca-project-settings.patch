@@ -1,0 +1,380 @@
+diff --git a/src/mobile/core/Session.cpp b/src/mobile/core/Session.cpp
+index 2ab93032..39ebffff 100644
+--- a/src/mobile/core/Session.cpp
++++ b/src/mobile/core/Session.cpp
+@@ -9,8 +9,10 @@
+ #include "libslic3r/AABBTreeIndirect.hpp"
+ #include "libslic3r/AppConfig.hpp"
+ #include "libslic3r/BoundingBox.hpp"
++#include "libslic3r/ClipperUtils.hpp"
+ #include "libslic3r/CutUtils.hpp"
+ #include "libslic3r/Format/bbs_3mf.hpp"
++#include "libslic3r/Format/STEP.hpp"
+ #include "libslic3r/Geometry.hpp"
+ #include "libslic3r/Config.hpp"
+ #include "libslic3r/GCode/GCodeProcessor.hpp"
+@@ -29,6 +31,7 @@
+ #include <admesh/stl.h>
+ #include <tbb/task_arena.h>
+ 
++#include <boost/algorithm/string/predicate.hpp>
+ #include <boost/filesystem.hpp>
+ #include <boost/nowide/cstdio.hpp>
+ #include <boost/nowide/fstream.hpp>
+@@ -928,42 +931,76 @@ std::vector<Session::PlateInfo> Session::open_project(const std::string& path)
+         throw std::runtime_error("No objects found in " + path);
+     }
+ 
++    // Bambu exports can contain empty per-filament arrays, even when the file
++    // declares multiple filaments. Orca splits these arrays by slot; omit empty
++    // overrides so each slot keeps its preset value instead of indexing an empty vector.
++    if (!project_config.empty()) {
++        for (const auto& key : im.bundle.filaments.default_preset().config.keys()) {
++            if (key == "compatible_printers" || key == "compatible_prints")
++                continue;
++            const auto* option = project_config.option(key);
++            if (option && option->is_vector() && static_cast<const ConfigOptionVectorBase*>(option)->empty())
++                project_config.erase(key);
++        }
++        im.bundle.load_config_model(path, std::move(project_config));
++    }
++
+     // Rebuild the plate list from scratch so opening a project truly replaces the
+     // current project rather than accumulating on top of it.
+     im.plates.clear();
+ 
+-    auto make_plate = [&](std::vector<int> obj_indices) {
++    auto make_plate = [&](const std::vector<int>& obj_indices,
++                          const std::set<size_t>* instance_ids = nullptr) {
+         auto plate = std::make_unique<Impl::Plate>();
+         plate->id = im.next_plate_id++;
+         for (int oi : obj_indices) {
+-            if (oi >= 0 && static_cast<size_t>(oi) < loaded.objects.size())
+-                plate->model.add_object(*loaded.objects[oi]);
++            if (oi < 0 || static_cast<size_t>(oi) >= loaded.objects.size())
++                continue;
++            const auto* source = loaded.objects[oi];
++            if (instance_ids && std::none_of(source->instances.begin(), source->instances.end(),
++                [&](const auto* instance) { return instance_ids->count(instance->loaded_id) != 0; }))
++                continue;
++
++            auto* copy = plate->model.add_object(*source);
++            if (instance_ids) {
++                for (size_t i = copy->instances.size(); i > 0; --i) {
++                    if (instance_ids->count(source->instances[i - 1]->loaded_id) == 0)
++                        copy->delete_instance(i - 1);
++                }
++            }
+         }
+         plate->undo.take_snapshot("Open project", plate->model);
+         im.plates.push_back(std::move(plate));
+     };
+ 
++    std::vector<int> all(loaded.objects.size());
++    for (size_t i = 0; i < all.size(); ++i)
++        all[i] = static_cast<int>(i);
++
+     if (plate_data_list.empty()) {
+-        // Single-plate .3mf (or a non-project mesh format upstream picked open):
+-        // put every object on one fresh plate.
+-        std::vector<int> all(loaded.objects.size());
+-        for (int i = 0; i < static_cast<int>(loaded.objects.size()); ++i) all[i] = i;
+-        make_plate(std::move(all));
++        make_plate(all);
+     } else {
+         for (const PlateData* pd : plate_data_list) {
+             if (pd == nullptr) continue;
+-            std::set<int> unique_obj;
+-            for (const auto& pair : pd->objects_and_instances)
+-                unique_obj.insert(pair.first);
+-            make_plate(std::vector<int>(unique_obj.begin(), unique_obj.end()));
++            if (pd->objects_and_instances.empty() && !pd->obj_inst_map.empty()) {
++                // Bambu 3MF import resolves identify_id onto ModelInstance::loaded_id.
++                std::set<size_t> instance_ids;
++                for (const auto& entry : pd->obj_inst_map) {
++                    if (entry.second.second > 0)
++                        instance_ids.insert(static_cast<size_t>(entry.second.second));
++                }
++                make_plate(all, &instance_ids);
++            } else {
++                std::set<int> unique_obj;
++                for (const auto& pair : pd->objects_and_instances)
++                    unique_obj.insert(pair.first);
++                make_plate(std::vector<int>(unique_obj.begin(), unique_obj.end()));
++            }
+         }
+         // If none of the plate data referenced any objects (a malformed 3mf), fall
+         // back to a single-plate open so we do not land the session plate-less.
+-        if (im.plates.empty()) {
+-            std::vector<int> all(loaded.objects.size());
+-            for (int i = 0; i < static_cast<int>(loaded.objects.size()); ++i) all[i] = i;
+-            make_plate(std::move(all));
+-        }
++        if (im.plates.empty())
++            make_plate(all);
+     }
+     release_PlateData_list(plate_data_list);
+ 
+@@ -974,10 +1011,19 @@ std::vector<Session::PlateInfo> Session::open_project(const std::string& path)
+ std::vector<ObjectInfo> Session::import(const std::string& path)
+ {
+     Impl& im = *m_impl;
+-    DynamicPrintConfig        project_config;
+-    ConfigSubstitutionContext substitutions(ForwardCompatibilitySubstitutionRule::Enable);
+-    Model loaded = Model::read_from_file(path, &project_config, &substitutions,
+-                                         LoadStrategy::LoadModel | LoadStrategy::LoadConfig | LoadStrategy::AddDefaultInstances);
++    Model loaded;
++    if (boost::iends_with(path, ".step") || boost::iends_with(path, ".stp")) {
++        Step step(path);
++        bool cancelled = false;
++        if (step.load() != Step::Step_Status::LOAD_SUCCESS ||
++            step.mesh(&loaded, cancelled, false) != Step::Step_Status::MESH_SUCCESS || cancelled)
++            throw std::runtime_error("Orca kon het STEP-bestand niet openen.");
++    } else {
++        DynamicPrintConfig project_config;
++        ConfigSubstitutionContext substitutions(ForwardCompatibilitySubstitutionRule::Enable);
++        loaded = Model::read_from_file(path, &project_config, &substitutions,
++                                       LoadStrategy::LoadModel | LoadStrategy::LoadConfig | LoadStrategy::AddDefaultInstances);
++    }
+     if (loaded.objects.empty())
+         throw std::runtime_error("No objects found in " + path);
+ 
+@@ -1309,6 +1355,116 @@ void Session::clear()
+     m_impl->current().undo.take_snapshot("Clear plate", m_impl->current().model);
+ }
+ 
++Session::PlateLayout Session::place_current_plate(PlacementMode mode)
++{
++    Impl& im = *m_impl;
++    Model& model = im.current().model;
++    const DynamicPrintConfig cfg = im.bundle.full_config();
++    PrintConfig limits;
++    limits.apply(cfg, true);
++    Polygon bed;
++    bed.points = get_bed_shape(cfg);
++    if (bed.points.size() < 3)
++        throw std::runtime_error("No printable area is available for this printer.");
++    Polygons excluded;
++    for (auto zone : get_bed_excluded_area(limits))
++        if (zone.points.size() >= 3 && zone.area() > 0)
++            excluded.push_back(std::move(zone));
++
++    const auto contour = [](const Polygon& polygon) {
++        PlateLayout::Contour points;
++        for (const Point& point : polygon.points)
++            points.push_back({unscaled<double>(point.x()), unscaled<double>(point.y())});
++        return points;
++    };
++    auto describe = [&]() {
++        PlateLayout layout;
++        layout.bed = contour(bed);
++        for (const Polygon& zone : excluded)
++            layout.excluded.push_back(contour(zone));
++        Polygons footprints;
++        layout.fits = true;
++        for (const ModelObject* object : model.objects) {
++            if (!object->printable) continue;
++            for (const ModelInstance* instance : object->instances) {
++                if (!instance->printable) continue;
++                Polygon footprint = object->convex_hull_2d(instance->get_matrix());
++                footprint.make_counter_clockwise();
++                const auto bounds = object->instance_bounding_box(*instance);
++                if (footprint.points.size() < 3 || bounds.min.z() < -0.02 ||
++                    bounds.max.z() > limits.printable_height.value + 0.02 ||
++                    !diff(Polygons{footprint}, Polygons{bed}).empty() ||
++                    !intersection(Polygons{footprint}, excluded).empty() ||
++                    !intersection(Polygons{footprint}, footprints).empty())
++                    layout.fits = false;
++                layout.objects.push_back(contour(footprint));
++                footprints.push_back(std::move(footprint));
++            }
++        }
++        layout.fits = layout.fits && !layout.objects.empty();
++        return layout;
++    };
++
++    if (mode == PlacementMode::Original) return describe();
++
++    // Put each printable instance on Z=0 before measuring or arranging it.
++    for (ModelObject* object : model.objects) {
++        if (!object->printable) continue;
++        for (ModelInstance* instance : object->instances) {
++            if (!instance->printable) continue;
++            const auto bounds = object->instance_bounding_box(*instance);
++            instance->set_offset(Z, instance->get_offset().z() - bounds.min.z());
++        }
++        object->invalidate_bounding_box();
++    }
++    im.current().sliced = false;
++
++    if (mode == PlacementMode::FitOnBed) {
++        auto layout = describe();
++        if (layout.fits) return layout;
++
++        BoundingBoxf group;
++        for (const auto& polygon : layout.objects)
++            for (const auto& point : polygon)
++                group.merge(Vec2d(point[0], point[1]));
++        if (group.defined) {
++            const Vec2d delta = im.bed_bbox().center() - group.center();
++            for (ModelObject* object : model.objects) {
++                if (!object->printable) continue;
++                for (ModelInstance* instance : object->instances) {
++                    if (!instance->printable) continue;
++                    instance->set_offset(X, instance->get_offset().x() + delta.x());
++                    instance->set_offset(Y, instance->get_offset().y() + delta.y());
++                }
++                object->invalidate_bounding_box();
++            }
++            layout = describe();
++            if (layout.fits) return layout;
++        }
++    }
++
++    ArrangeParams params(scaled(min_object_distance(cfg)));
++    params.allow_rotations = mode == PlacementMode::Optimized;
++    params.parallel = false;
++    params.printable_height = float(limits.printable_height.value);
++    for (const Polygon& zone : excluded) {
++        arrangement::ArrangePolygon obstacle;
++        obstacle.poly.contour = zone;
++        obstacle.bed_idx = 0;
++        params.excluded_regions.push_back(std::move(obstacle));
++    }
++    ModelInstancePtrs instances;
++    auto items = get_arrange_polys(model, instances);
++    arrangement::arrange(items, bed.points, params);
++    if (std::any_of(items.begin(), items.end(), [](const auto& item) { return item.bed_idx != 0; })) {
++        auto layout = describe();
++        layout.fits = false;
++        return layout;
++    }
++    apply_arrange_polys(items, instances, throw_if_out_of_bed);
++    return describe();
++}
++
+ void Session::arrange()
+ {
+     Impl&                    im  = *m_impl;
+@@ -1403,6 +1559,7 @@ SliceResult Session::slice(const ProgressFn& on_progress)
+             // The "plugins" manifest the slicing-pipeline hooks resolve references through; a
+             // no-op unless the plugin runtime installed its resolver.
+             config.update_plugin_manifest();
++            im.current().print.is_BBL_printer() = im.bundle.is_bbl_vendor();
+             im.current().print.apply(im.current().model, config);
+             std::vector<StringObjectException> validation_warnings;
+             const StringObjectException        err = im.current().print.validate(&validation_warnings);
+@@ -1494,6 +1651,52 @@ std::string Session::export_gcode(const std::string& path)
+     return written;
+ }
+ 
++void Session::export_bambu_package(const std::string& path, const std::string& gcode)
++{
++    Impl::Plate& plate = m_impl->current();
++    if (!plate.exported || !plate.print.is_BBL_printer())
++        throw std::runtime_error("A sliced Bambu plate is required.");
++
++    Model model = plate.model;
++    std::set<std::pair<int, int>> instances;
++    for (size_t object = 0; object < model.objects.size(); ++object) {
++        for (size_t instance = 0; instance < model.objects[object]->instances.size(); ++instance)
++            instances.emplace(static_cast<int>(object), static_cast<int>(instance));
++    }
++    const auto& result = plate.gcode_result;
++    PlateData metadata(0, instances, false);
++    metadata.gcode_file = gcode;
++    metadata.is_sliced_valid = true;
++    metadata.gcode_prediction = std::to_string(static_cast<int>(statistics().print_time_s));
++    metadata.gcode_weight = std::to_string(statistics().filament_g);
++    metadata.toolpath_outside = result.toolpath_outside;
++    metadata.is_support_used = plate.print.is_support_used();
++    metadata.is_label_object_enabled = result.label_object_enabled;
++    metadata.limit_filament_maps = result.limit_filament_maps;
++    metadata.layer_filaments = result.layer_filaments;
++    metadata.filament_change_sequence = result.filament_change_sequence;
++    metadata.nozzle_change_sequence = result.nozzle_change_sequence;
++    metadata.optimal_assignment = result.optimal_assignment;
++    metadata.first_layer_time = std::to_string(result.initial_layer_time);
++    metadata.parse_filament_info(&plate.gcode_result);
++    if (const auto group = plate.print.get_layered_nozzle_group_result())
++        metadata.nozzle_group_result = *group;
++
++    auto thumbnail = render_plate_thumbnail(model, bed(), 300, 300);
++    metadata.plate_thumbnail.load_from(thumbnail);
++    DynamicPrintConfig config = plate.print.full_print_config();
++    StoreParams params;
++    params.path = path;
++    params.model = &model;
++    params.config = &config;
++    params.plate_data_list = { &metadata };
++    params.thumbnail_data = { &thumbnail };
++    params.strategy = SaveStrategy::Zip64 | SaveStrategy::Silence | SaveStrategy::SplitModel |
++                      SaveStrategy::WithGcode | SaveStrategy::SkipModel;
++    if (!store_bbs_3mf(params))
++        throw std::runtime_error("Could not write the sliced Bambu 3MF.");
++}
++
+ SliceStatistics Session::statistics() const
+ {
+     const Impl&     im = *m_impl;
+@@ -1519,9 +1722,15 @@ SliceStatistics Session::statistics() const
+ 
+ MeshData Session::mesh(unsigned long id) const
+ {
+-    MeshData           out;
++    return mesh(id, std::numeric_limits<std::size_t>::max());
++}
++
++MeshData Session::mesh(unsigned long id, std::size_t triangle_limit) const
++{
++    MeshData out;
+     const ModelObject* obj = m_impl->find_object(id);
+-    if (obj == nullptr)
++    if (obj == nullptr || obj->instances.empty() ||
++        obj->facets_count() > triangle_limit / obj->instances.size())
+         return out;
+ 
+     // ModelObject::mesh() is the object's volumes placed by every instance, so it is
+diff --git a/src/mobile/core/Session.hpp b/src/mobile/core/Session.hpp
+index 8f6ee760..cb4637d1 100644
+--- a/src/mobile/core/Session.hpp
++++ b/src/mobile/core/Session.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <cstddef>
++
+ #include <array>
+ #include <functional>
+ #include <memory>
+@@ -369,6 +371,16 @@ public:
+     };
+     PickHit                  pick_at(const Vec3& ray_origin, const Vec3& ray_direction) const;
+     void                     clear();
++    enum class PlacementMode { Original, Automatic, FitOnBed, Optimized };
++    struct PlateLayout {
++        using Contour = std::vector<std::array<double, 2>>;
++        Contour bed;
++        std::vector<Contour> excluded;
++        std::vector<Contour> objects;
++        bool fits = false;
++    };
++    PlateLayout place_current_plate(PlacementMode mode);
++
+     void                     arrange();
+ 
+     // Plates. A project holds one or more plates; every model / print method above
+@@ -436,11 +448,13 @@ public:
+ 
+     // Export the processed print. Returns the path written; throws std::runtime_error.
+     std::string              export_gcode(const std::string& path);
++    void                     export_bambu_package(const std::string& path, const std::string& gcode);
+     SliceStatistics          statistics() const;
+ 
+     // Renderer input. mesh() is the object's triangles in world space (empty for an unknown
+     // id); preview() is the toolpath of the last exported G-code (empty before export).
+     MeshData                 mesh(unsigned long id) const;
++    MeshData                 mesh(unsigned long id, std::size_t triangle_limit) const;
+     PreviewData              preview() const;
+ 
+ private:

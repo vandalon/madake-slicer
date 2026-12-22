@@ -1,0 +1,2806 @@
+import ImageIO
+import Security
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct PrinterView: View {
+    @Binding var job: PrinterJob?
+    @ObservedObject var connection: PrinterConnection
+    @Binding var printOptions: PrinterStartOptions?
+    @Binding var printDefaults: PrinterStartOptions
+    @Binding var assignments: [Int: Int]
+    @Binding var useAMS: Bool
+    var isActiveTab = true
+    var demoModel: String? = nil
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.printLANAccent) private var accent
+    @AppStorage("printLANAccent") private var selectedAccent: PrintLANAccent = .iceBlue
+    @AppStorage("printerHost") private var host = ""
+    @AppStorage("printerSerial") private var serial = ""
+    @AppStorage("printerModel") private var model = ""
+    @AppStorage("printerAutoConnect") private var autoConnect = true
+    @AppStorage("printerAutoPlayCamera") private var autoPlayCamera = false
+    @State private var autoPlayDismissed = false
+    @State private var externalCamera: ExternalCameraStream?
+    @State private var cameraAddress = ""
+    @State private var cameraUsername = ""
+    @State private var cameraPassword = ""
+    @State private var cameraSourceRevision = UUID()
+    @State private var cameraSettingsError: String?
+    @AppStorage("printLANSavedPrinters") private var savedPrintersData = Data()
+    @State private var accessCode = ""
+    @State private var credentialWarning = false
+    @State private var restoredConnection = false
+    @State private var restoredPanel = false
+    @AppStorage("printLANLastPrinterPanel") private var lastPanel = ""
+    @State private var confirmStop = false
+    @State private var showCamera = false
+    @State private var snapshot: UIImage?
+    @State private var snapshotTime: Date?
+    @State private var snapshotAttempt = 0
+    @State private var showSettings = false
+    @State private var openingDemo = false
+    @State private var showDemo = false
+    @State private var skippedParts: Set<Int> = []
+    @State private var confirmSkip = false
+    @State private var showSkipParts = false
+    @State private var showSkipPartList = false
+    @State private var selectedHeater: HeaterSelection?
+    @State private var selectedSlot: PrinterAMSSlot?
+    @State private var selectedDryer: DryerSelection?
+    @State private var showPartImporter = false
+    @AppStorage("printLANLanguage") private var language = "en"
+    @State private var confirmStart: PrinterJob?
+
+    private var safetySection: some View {
+        let status = connection.status
+        let detectors = PrinterDetection.allCases.filter { status?.detection($0) != nil }
+        return Section {
+            if let status {
+                if let doorCheck = status.doorCheck {
+                    Picker(L("Bij open deur"), selection: Binding(
+                        get: { doorCheck }, set: connection.setDoorCheck
+                    )) {
+                        ForEach(PrinterDoorCheck.allCases) { mode in Text(mode.title).tag(mode) }
+                    }
+                    .disabled(!status.isReadyForNewJob)
+                }
+                if let enabled = status.idleHeatingProtection {
+                    Toggle(L("Bescherming tegen doorverwarmen"), isOn: Binding(
+                        get: { enabled }, set: connection.setIdleHeatingProtection
+                    ))
+                    .disabled(!status.isReadyForNewJob)
+                }
+                if let enabled = status.filamentTangleProtection {
+                    Toggle(PrinterSetting.tangleDetection.title, isOn: Binding(
+                        get: { enabled }, set: { connection.setPrinterSetting(.tangleDetection, enabled: $0) }
+                    ))
+                    .disabled(!status.isReadyForNewJob)
+                }
+                if let mode = status.smartNozzleClumpingMode {
+                    Picker(L("Nozzle-inspectie door aftasten"), selection: Binding(
+                        get: { mode }, set: connection.setSmartNozzleClumpingMode
+                    )) {
+                        Text(L("Uit")).tag(0)
+                        Text(L("Aan")).tag(1)
+                        Text(L("Automatisch")).tag(2)
+                    }
+                    .disabled(!status.isReadyForNewJob)
+                }
+                ForEach(detectors) { feature in
+                    if let reading = status.detection(feature) {
+                        Toggle(feature.title, isOn: Binding(
+                            get: { reading.enabled },
+                            set: { connection.setDetection(feature, enabled: $0, sensitivity: reading.sensitivity) }
+                        ))
+                        .disabled(!status.isReadyForNewJob)
+                        if reading.enabled, let sensitivity = reading.sensitivity {
+                            Picker(L("Gevoeligheid"), selection: Binding(
+                                get: { sensitivity },
+                                set: { connection.setDetection(feature, enabled: true, sensitivity: $0) }
+                            )) {
+                                ForEach(PrinterDetection.Sensitivity.allCases) { level in Text(level.title).tag(level) }
+                            }
+                            .accessibilityLabel(feature.title + " · " + L("Gevoeligheid"))
+                            .disabled(!status.isReadyForNewJob)
+                        }
+                    }
+                }
+                if detectors.isEmpty && status.doorCheck == nil && status.idleHeatingProtection == nil &&
+                    status.filamentTangleProtection == nil && status.smartNozzleClumpingMode == nil {
+                    Text(L("Deze printer meldt geen veiligheidsopties via LAN."))
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(L("Verbind je printer om de veiligheidsopties te bekijken."))
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text(L("Veiligheid"))
+        } footer: {
+            Text(L("De opties hangen af van je printer en firmware. Wijzigen kan als de printer gereed is."))
+        }
+    }
+
+    private var displayModel: String { demoModel ?? model }
+
+    private struct SavedPrinter: Codable, Identifiable {
+        let host: String
+        let serial: String
+        let model: String
+
+        var id: String { serial.uppercased() }
+        var name: String { model.isEmpty ? host : model }
+    }
+
+    private var savedPrinters: [SavedPrinter] {
+        (try? JSONDecoder().decode([SavedPrinter].self, from: savedPrintersData)) ?? []
+    }
+
+    private var usesJPEGCamera: Bool {
+        ["Bambu Lab A1", "Bambu Lab A1 mini", "Bambu Lab A2L",
+         "Bambu Lab P1P", "Bambu Lab P1S"].contains(displayModel)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollViewReader { reader in
+                Group {
+                    if connection.phase == .connected, let status = connection.status {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 12) {
+                                if let job {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        Text(L("Klaargezet printpakket")).font(.headline)
+                                        preparedPrintDetails(job)
+                                    }
+                                    .padding(12)
+                                    .background(PrintLANTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+                                    .id(job.id)
+                                }
+                                dashboard(status)
+                                connectionMessage
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: 700)
+                            .frame(maxWidth: .infinity)
+                            .background {
+                                PrinterScrollBoundary().allowsHitTesting(false)
+                            }
+                        }
+                    } else if connection.isDemo {
+                        ContentUnavailableView(L("Voorbeeldgegevens konden niet worden geladen."), systemImage: "printer")
+                    } else {
+                        List {
+                            if let job {
+                                Section(L("Klaargezet printpakket")) {
+                                    preparedPrintDetails(job)
+                                }
+                                .id(job.id)
+                            }
+                            if connection.phase == .connecting {
+                                Section {
+                                    ProgressView(L("Verbinden met printer…"))
+                                    Button(L("Annuleer"), role: .cancel, action: disconnect)
+                                }
+                            } else {
+                                connectionForm
+                            }
+                            connectionMessage
+                        }
+                        .listSectionSpacing(.compact)
+                    }
+                }
+                .task(id: isActiveTab ? job?.id : nil) {
+                    guard isActiveTab, let jobID = job?.id else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    reader.scrollTo(jobID, anchor: .top)
+                }
+            }
+            .background(PrintLANTheme.canvas)
+            .navigationTitle(connection.phase == .connected ? "" : L("Printer"))
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar(connection.phase == .connected ? .hidden : .visible, for: .navigationBar)
+            .toolbar {
+                if connection.phase != .connected {
+                    if !connection.isDemo {
+                        ToolbarItem(placement: .cancellationAction) {
+                            printerSwitcher {
+                                Label(L("Printers"), systemImage: "list.bullet")
+                            }
+                        }
+                    }
+                    ToolbarItem(placement: .primaryAction) { optionsButton }
+                }
+            }
+            .sheet(isPresented: $showSettings, onDismiss: {
+                if openingDemo {
+                    openingDemo = false
+                    showDemo = true
+                }
+            }) {
+                NavigationStack {
+                    Form {
+                        if !connection.isDemo {
+                            Section(L("App")) {
+                                Picker(L("Taal"), selection: $language) {
+                                    Text(L("Systeem")).tag("system")
+                                    Text(verbatim: "English").tag("en")
+                                    Text(verbatim: "Nederlands").tag("nl")
+                                }
+                                Picker(L("Accentkleur"), selection: $selectedAccent) {
+                                    ForEach(PrintLANAccent.allCases) { choice in
+                                        Label {
+                                            Text(choice.name)
+                                        } icon: {
+                                            Image(systemName: "circle.fill").foregroundStyle(choice.fill)
+                                        }
+                                        .tag(choice)
+                                    }
+                                }
+                                Button(L("Printerdemo"), systemImage: "testtube.2") {
+                                    openingDemo = true
+                                    showSettings = false
+                                }
+                            }
+                            Section(L("Over Madake Slicer")) {
+                                NavigationLink(L("Privacybeleid")) {
+                                    MadakeLegalText(title: L("Privacybeleid"), filename: "Privacy.txt")
+                                }
+                                if let url = legalURL("MadakePrivacyURL") {
+                                    Link(L("Privacybeleid online"), destination: url)
+                                }
+                                NavigationLink(L("Opensourcelicenties")) {
+                                    licenseList
+                                }
+                                if let url = legalURL("MadakeSourceURL") {
+                                    Link(L("Broncode van deze versie"), destination: url)
+                                }
+                            }
+                        }
+                        if !connection.isDemo {
+                            Section(L("Verbinding")) {
+                                PrinterLANHelpLink()
+                                diagnosticsLogLink
+                            }
+                            cameraSettings
+                        }
+                        Section {
+                            PrintStartOptionsFields(options: $printDefaults)
+                        } header: {
+                            Text(L("Standaard printopties"))
+                        } footer: {
+                            Text(L("Geldt voor projecten die de standaardinstellingen gebruiken."))
+                        }
+                        safetySection
+                        if let status = connection.status {
+                            settings(status)
+                            climateSettings(status)
+                            amsSettings(status)
+                            Section {
+                                ForEach(PrinterSetting.allCases.filter { $0 != .tangleDetection && (!$0.needsAMS || !status.amsUnits.isEmpty) },
+                                        id: \.rawValue) { option in
+                                    printerSettingRow(option, status: status)
+                                }
+                            } header: {
+                                Text(L("Printer"))
+                            } footer: {
+                                Text(L("Beschikbaarheid hangt af van de firmware. Wijzigen kan als de printer gereed is."))
+                            }
+                            Section {
+                                if !connection.isDemo {
+                                    LabeledContent("Firmware", value: connection.firmware ?? L("Onbekend"))
+                                    Button(L("Vernieuw status"), systemImage: "arrow.clockwise", action: connection.refresh)
+                                    Button(L("Verbreek verbinding"), role: .destructive) {
+                                        disconnect()
+                                        showSettings = false
+                                    }
+                                }
+                            }
+                        }
+                        if let message = connection.message {
+                            Section { Text(message).foregroundStyle(.secondary) }
+                        }
+                    }
+                    .navigationTitle(L("Opties"))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(L("Klaar")) { showSettings = false }
+                        }
+                    }
+                }
+            }
+            .fullScreenCover(isPresented: $showDemo) { PrinterDemoView() }
+            .sheet(item: $selectedHeater) { selection in
+                NavigationStack {
+                    PrinterValueEditor(title: selection.heater.title, unit: "°C", initial: selection.target,
+                                       limit: selection.heater.max, step: 5) { degrees in
+                        connection.setTemperature(selection.heater, degrees: degrees, model: displayModel)
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(L("Annuleer")) { selectedHeater = nil }
+                        }
+                    }
+                }
+                .presentationDetents([.medium, .large])
+            }
+            .sheet(item: $selectedSlot) { slot in
+                NavigationStack {
+                    AMSFilamentEditor(connection: connection, slot: slot)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button(L("Sluiten")) { selectedSlot = nil }
+                            }
+                        }
+                }
+                .presentationDetents([.medium, .large])
+            }
+            .sheet(item: $selectedDryer) { selection in
+                NavigationStack {
+                    AMSDryerEditor(connection: connection, unit: selection.id)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button(L("Sluiten")) { selectedDryer = nil }
+                            }
+                        }
+                }
+                .presentationDetents([.medium, .large])
+            }
+            .sheet(isPresented: $showSkipParts, onDismiss: {
+                skippedParts.removeAll()
+                showSkipPartList = false
+            }) {
+                NavigationStack {
+                    Form {
+                        if connection.loadingParts {
+                            ProgressView(L("Onderdelen ophalen…"))
+                        } else if connection.skippableParts.isEmpty {
+                            ContentUnavailableView(L("Onderdelen overslaan"), systemImage: "square.dashed",
+                                description: Text(connection.partsMessage ??
+                                    L("Madake Slicer heeft geen objectgegevens voor deze lopende print.")))
+                            Button(L("Probeer opnieuw"), systemImage: "arrow.clockwise") {
+                                Task { await connection.loadActiveParts() }
+                            }
+                            Button(L("Open actief printbestand"), systemImage: "folder") {
+                                showPartImporter = true
+                            }
+                            if let title = connection.status?.file, !title.isEmpty {
+                                Text(String(format: L("Kies exact het geslicete 3MF-bestand van %@."), title))
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        } else {
+                            let plate = connection.activePartPlate
+                            if plate?.mask != nil {
+                                Picker(L("Onderdelen kiezen"), selection: $showSkipPartList) {
+                                    Label(L("Bouwplaat"), systemImage: "square.grid.3x3").tag(false)
+                                    Label(L("Lijst"), systemImage: "list.bullet").tag(true)
+                                }
+                                .pickerStyle(.segmented)
+                            }
+                            if let plate, !showSkipPartList {
+                                SkipPlateMap(plate: plate, selected: skippedParts,
+                                             available: Set(connection.skippableParts.map(\.id))) { part in
+                                    if skippedParts.contains(part) { skippedParts.remove(part) }
+                                    else { skippedParts.insert(part) }
+                                }
+                                .id(plate.mask?.id)
+                                .listRowInsets(EdgeInsets(top: 6, leading: 8, bottom: 8, trailing: 8))
+                            }
+                            if showSkipPartList || plate?.mask == nil {
+                                skipPartChoices(connection.skippableParts)
+                            }
+                        }
+                        if let feedback = connection.skipMessage {
+                            Text(feedback).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if !connection.loadingParts, !connection.skippableParts.isEmpty {
+                            skipSelectionFooter(total: connection.skippableParts.count)
+                        }
+                    }
+                    .onChange(of: connection.status?.activePartJob) { _, _ in
+                        skippedParts.removeAll()
+                    }
+                    .onChange(of: connection.skippableParts.map(\.id)) { _, ids in
+                        skippedParts.formIntersection(ids)
+                    }
+                    .task { await connection.loadActiveParts() }
+                    .fileImporter(isPresented: $showPartImporter,
+                                  allowedContentTypes: [UTType(importedAs: "org.3mf.3mf")]) { result in
+                        if case .success(let url) = result { Task { await connection.importActiveParts(url) } }
+                    }
+                    .navigationTitle(L("Onderdelen overslaan"))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button(L("Wis selectie")) { skippedParts.removeAll() }
+                                .disabled(skippedParts.isEmpty)
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(L("Klaar")) { showSkipParts = false }
+                        }
+                    }
+                    .confirmationDialog(L("Geselecteerde onderdelen overslaan?"), isPresented: $confirmSkip,
+                                        titleVisibility: .visible) {
+                        Button(L("Onderdelen overslaan"), role: .destructive) {
+                            if connection.skipParts(skippedParts) { skippedParts.removeAll() }
+                        }
+                    }
+                }
+                .presentationDetents([.large])
+            }
+            .task {
+                guard !connection.isDemo, !restoredConnection else { return }
+                restoredConnection = true
+                loadCode()
+                if savedPrinters.isEmpty, !accessCode.isEmpty {
+                    rememberPrinter(host: host, serial: serial)
+                }
+                restorePanelIfReady()
+                reconnectIfEnabled()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, restoredConnection { reconnectIfEnabled() }
+            }
+            .onChange(of: visiblePanel) { _, panel in
+                if restoredPanel { lastPanel = panel }
+            }
+            .onChange(of: serial) { _, _ in if !connection.isDemo { loadCode() } }
+            .onChange(of: cameraAccount, initial: true) { _, account in
+                guard !connection.isDemo else { return }
+                let stored = PrinterCodeStore.read(serial: account, service: .camera)
+                applyCameraStream(ExternalCameraStream(storedValue: stored))
+                cameraSettingsError = nil
+                autoPlayDismissed = false
+            }
+            .onChange(of: isActiveTab) { _, active in
+                if active { autoPlayDismissed = false }
+            }
+            .onChange(of: autoPlayCamera) { _, _ in
+                autoPlayDismissed = false
+            }
+            .onChange(of: job?.id) { _, _ in skippedParts.removeAll() }
+            .onChange(of: connection.phase) { _, phase in
+                guard !connection.isDemo else { return }
+                if phase == .disconnected {
+                    resetPrinterControls()
+                } else if phase == .connected, let endpoint = connection.endpoint {
+                    rememberPrinter(host: endpoint.host, serial: endpoint.serial)
+                    credentialWarning = !PrinterCodeStore.save(endpoint.code, serial: endpoint.serial)
+                    restorePanelIfReady()
+                }
+            }
+            .alert(L("LAN-code kon niet worden bewaard"), isPresented: $credentialWarning) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(L("Je kunt de printer nu gebruiken. Na een herstart moet je de code mogelijk opnieuw invoeren."))
+            }
+            .confirmationDialog(L("Print starten?"), isPresented: Binding(
+                get: { confirmStart != nil },
+                set: { if !$0 { confirmStart = nil } }
+            ), titleVisibility: .visible, presenting: confirmStart) { job in
+                Button(L("Start print")) {
+                    connection.start(job, configuredModel: model, assignments: useAMS ? assignments : [:], options: printOptions ?? printDefaults)
+                }
+            } message: { job in
+                Text(String(format: L("Controleer of de bouwplaat vrij is en de nozzle en filamentkeuze bij %@ passen."), job.name))
+            }
+            .confirmationDialog(L("Lopende print stoppen?"), isPresented: $confirmStop, titleVisibility: .visible) {
+                Button(L("Stop print"), role: .destructive) { connection.send(.stop) }
+            } message: {
+                Text(L("Een gestopte print kan niet worden hervat."))
+            }
+        }
+    }
+
+    private func skipPartChoices(_ parts: [PrinterJob.Part]) -> some View {
+        ForEach(parts) { part in
+            Toggle(isOn: Binding(
+                get: { skippedParts.contains(part.id) },
+                set: { enabled in
+                    if enabled { skippedParts.insert(part.id) }
+                    else { skippedParts.remove(part.id) }
+                }
+            )) {
+                Text(part.displayName)
+            }
+        }
+    }
+
+    private func skipSelectionFooter(total: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(String(format: L("%@ van %@ geselecteerd"), String(skippedParts.count), String(total)))
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Button(L("Selectie overslaan"), systemImage: "forward", role: .destructive) {
+                confirmSkip = true
+            }
+            .buttonStyle(PrintLANPrimaryButton())
+            .disabled(skippedParts.isEmpty || skippedParts.count >= total)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.regularMaterial)
+    }
+
+    private var visiblePanel: String {
+        if showSettings { return "options" }
+        if showSkipParts { return "parts" }
+        if let dryer = selectedDryer { return "dryer:\(dryer.id)" }
+        if let slot = selectedSlot { return "slot:\(slot.id)" }
+        if let selection = selectedHeater {
+            switch selection.heater {
+            case .nozzle(let tool): return "heater:" + (tool.map(String.init) ?? "nozzle")
+            case .bed: return "heater:bed"
+            case .chamber: return "heater:chamber"
+            }
+        }
+        if showCamera { return "camera" }
+        return ""
+    }
+
+    private func restorePanelIfReady() {
+        guard !restoredPanel else { return }
+        if lastPanel.isEmpty || lastPanel == "options" {
+            restoredPanel = true
+            showSettings = lastPanel == "options"
+            return
+        }
+        guard let status = connection.status, connection.phase == .connected else { return }
+        restoredPanel = true
+        let route = lastPanel.split(separator: ":", maxSplits: 1).map(String.init)
+        let parameter = route.count == 2 ? route[1] : ""
+        switch route.first {
+        case "parts":
+            showSkipParts = status.isPrinting || status.isPaused
+        case "camera":
+            showCamera = externalCamera != nil || usesJPEGCamera || !status.rtspDisabled
+        case "slot":
+            selectedSlot = (status.amsSlots + status.externalSpools).first { $0.id == Int(parameter) }
+        case "dryer":
+            if let unit = Int(parameter), status.amsUnits.contains(where: { $0.unitID == unit && $0.canDry }) {
+                selectedDryer = DryerSelection(id: unit)
+            }
+        case "heater":
+            let heater: PrinterHeater?
+            switch parameter {
+            case "bed": heater = status.bed == nil ? nil : .bed
+            case "chamber":
+                heater = status.chamber != nil && (displayModel == "Bambu Lab X2D" || displayModel.hasPrefix("Bambu Lab H2")) ?
+                    .chamber : nil
+            case "nozzle": heater = status.nozzle == nil ? nil : .nozzle(nil)
+            default:
+                if let tool = Int(parameter), let reading = status.toolTemperatures[tool] {
+                    selectedHeater = HeaterSelection(heater: .nozzle(tool), target: reading.target)
+                }
+                heater = nil
+            }
+            if let heater { selectedHeater = HeaterSelection(heater: heater, target: status.targets[heater]) }
+        default: break
+        }
+        lastPanel = visiblePanel
+    }
+
+    @ViewBuilder
+    private func printerSettingRow(_ option: PrinterSetting, status: PrinterStatus) -> some View {
+        if let enabled = status.options[option] {
+            Button {
+                connection.setPrinterSetting(option, enabled: !enabled)
+            } label: {
+                LabeledContent(option.title) {
+                    Image(systemName: enabled ? "checkmark.square.fill" : "square")
+                        .font(.title3)
+                        .foregroundStyle(enabled ? accent.tint : Color.secondary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(L(enabled ? "Aan" : "Uit"))
+            .disabled(!status.isReadyForNewJob)
+        } else {
+            unknownSettingRow(option.title)
+        }
+    }
+
+    private func unknownSettingRow(_ title: String) -> some View {
+        LabeledContent(title) {
+            Label(L("Onbekend"), systemImage: "minus.square")
+                .font(.subheadline)
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private var connectionMessage: some View {
+        if let message = connection.message {
+            HStack(spacing: 4) {
+                Label(message, systemImage: "exclamationmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                dismissMessageButton(action: connection.dismissConnectionMessage)
+            }
+        }
+    }
+
+    private var connectionForm: some View {
+        Section {
+            Picker(L("Printermodel"), selection: $model) {
+                Text(L("Kies model")).tag("")
+                ForEach(Self.printerModels, id: \.self) { Text($0).tag($0) }
+            }
+            TextField(L("IP-adres of hostnaam"), text: $host)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            TextField(L("Serienummer"), text: $serial)
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+            TextField(L("LAN-toegangscode"), text: $accessCode)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button(L("Verbind"), systemImage: "wifi") {
+                autoConnect = true
+                connect()
+            }
+            .buttonStyle(PrintLANPrimaryButton())
+            .disabled(host.isEmpty || serial.isEmpty || accessCode.isEmpty)
+            PrinterLANHelpLink()
+        } header: {
+            Text(L("Verbind via LAN"))
+        } footer: {
+            Text(L("Je iPhone moet de printer via het netwerk kunnen bereiken. De toegangscode staat in het LAN-only-menu op de printer."))
+        }
+    }
+
+    private func loadCode() {
+        accessCode = PrinterCodeStore.read(serial: serial)
+    }
+
+    private func legalURL(_ key: String) -> URL? {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String,
+              let url = URL(string: value), url.scheme == "https", url.host != nil else { return nil }
+        return url
+    }
+
+    private var licenseList: some View {
+        List {
+            NavigationLink(L("Licentievermeldingen")) {
+                MadakeLegalText(title: L("Licentievermeldingen"), filename: "Notices.txt")
+            }
+            NavigationLink("GNU AGPL v3") {
+                MadakeLegalText(title: "GNU AGPL v3", filename: "AGPL-3.0.txt")
+            }
+            let notices = Bundle.main.urls(forResourcesWithExtension: "txt", subdirectory: "Legal/Notices") ?? []
+            ForEach(notices.sorted { $0.lastPathComponent < $1.lastPathComponent }, id: \.self) { url in
+                let name = url.deletingPathExtension().lastPathComponent
+                NavigationLink(name) {
+                    MadakeLegalText(title: name, filename: url.lastPathComponent, folder: "Legal/Notices")
+                }
+            }
+        }
+        .navigationTitle(L("Opensourcelicenties"))
+    }
+
+    private func reconnectIfEnabled() {
+        guard autoConnect, connection.phase == .disconnected,
+              !host.isEmpty, !serial.isEmpty, !accessCode.isEmpty else { return }
+        connect()
+    }
+
+    private func connect() {
+        connection.connect(host: host.trimmingCharacters(in: .whitespacesAndNewlines),
+                           serial: serial.trimmingCharacters(in: .whitespacesAndNewlines),
+                           accessCode: accessCode.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private func disconnect() {
+        autoConnect = false
+        connection.disconnect()
+    }
+
+    private func rememberPrinter(host: String, serial: String) {
+        let host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, !serial.isEmpty else { return }
+        let printer = SavedPrinter(host: host, serial: serial, model: model)
+        var printers = savedPrinters
+        if let index = printers.firstIndex(where: { $0.id == printer.id }) {
+            printers[index] = printer
+        } else {
+            printers.append(printer)
+        }
+        if let data = try? JSONEncoder().encode(printers) { savedPrintersData = data }
+    }
+
+    private func selectPrinter(_ printer: SavedPrinter?) {
+        guard connection.uploadingJobID == nil else { return }
+        if let printer, connection.endpoint?.serial.uppercased() == printer.id { return }
+        connection.disconnect()
+        resetPrinterControls()
+        lastPanel = ""
+        restoredPanel = true
+        host = printer?.host ?? ""
+        model = printer?.model ?? ""
+        serial = printer?.serial ?? ""
+        loadCode()
+        autoConnect = printer != nil
+        reconnectIfEnabled()
+    }
+
+    private func printerSwitcher<Label: View>(@ViewBuilder label: () -> Label) -> some View {
+        Menu {
+            if connection.phase == .connected {
+                Button(L("Vernieuw status"), systemImage: "arrow.clockwise", action: connection.refresh)
+            }
+            ForEach(savedPrinters) { printer in
+                Button {
+                    selectPrinter(printer)
+                } label: {
+                    Text(printer.name)
+                    if !printer.model.isEmpty {
+                        Text(printer.host + " · " + printer.serial.suffix(4))
+                    }
+                    if printer.id == serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+            Button(L("Printer toevoegen"), systemImage: "plus") { selectPrinter(nil) }
+        } label: {
+            label()
+        }
+        .disabled(connection.uploadingJobID != nil)
+    }
+
+    private static let printerModels: [String] = {
+        struct Catalog: Decodable {
+            struct Model: Decodable { let name: String }
+            let machine_model_list: [Model]
+        }
+        guard let url = Bundle.main.url(forResource: "BBL", withExtension: "json",
+                                        subdirectory: "OrcaProfiles/profiles"),
+              let data = try? Data(contentsOf: url),
+              let catalog = try? JSONDecoder().decode(Catalog.self, from: data) else { return [] }
+        return Array(Set(catalog.machine_model_list.map(\.name))).sorted()
+    }()
+
+    @ViewBuilder
+    private func preparedPrintDetails(_ job: PrinterJob) -> some View {
+        LabeledContent(L("Bouwplaat"), value: job.name)
+        LabeledContent(L("Doelprinter"), value: job.model)
+        if let profile = job.nozzleProfile {
+            LabeledContent(L("Nozzleprofiel"), value: profile)
+        }
+        DisclosureGroup(L("Printopties")) {
+            PrintStartOptionsFields(options: Binding(
+                get: { printOptions ?? printDefaults },
+                set: { printOptions = $0 == printDefaults ? nil : $0 }
+            ))
+            if printOptions != nil {
+                Button(L("Gebruik standaardinstellingen")) { printOptions = nil }
+            }
+        }
+        if connection.uploadingJobID == job.id {
+            TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                if let progress = connection.uploadProgress, progress.totalUnitCount > 0 {
+                    ProgressView(value: progress.fractionCompleted) {
+                        Text(progress.isFinished ? L("Upload controleren…") : L("Pakket uploaden…"))
+                    }
+                } else {
+                    ProgressView(L("Pakket uploaden…"))
+                }
+            }
+            Button(L("Annuleer upload"), role: .cancel, action: connection.cancelUpload)
+        } else if connection.uploadedJobID == job.id {
+            Label(L("Upload gecontroleerd"), systemImage: "checkmark.circle")
+            filamentControls(job)
+        } else if !FTPSBridge.isAvailable {
+            Text(L("De FTPS-bibliotheek ontbreekt in deze build.")).foregroundStyle(.secondary)
+        } else if model != job.model {
+            Text(String(format: L("Kies %@ bij het koppelen van de printer."), job.model)).foregroundStyle(.secondary)
+        } else if connection.phase == .connected {
+            Button(L("Upload naar printer"), systemImage: "square.and.arrow.up") {
+                connection.upload(job, configuredModel: model)
+            }
+            .buttonStyle(PrintLANPrimaryButton())
+            .disabled(connection.uploadingJobID != nil)
+        }
+    }
+
+    private var cameraAccount: String {
+        connection.endpoint?.serial ?? serial.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var cameraSettings: some View {
+        Section(L("Camera")) {
+            Toggle(isOn: $autoPlayCamera) {
+                Label(L("Speel livebeeld automatisch af"), systemImage: "play.rectangle")
+            }
+            if !cameraAccount.isEmpty {
+                TextField(L("URL van camerastream"), text: $cameraAddress)
+                    .textContentType(.URL)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .privacySensitive()
+                TextField(L("Gebruikersnaam camera (optioneel)"), text: $cameraUsername)
+                    .textContentType(.username)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .privacySensitive()
+                SecureField(L("Camerawachtwoord (optioneel)"), text: $cameraPassword)
+                    .textContentType(.password)
+                    .privacySensitive()
+                Button(L("Bewaar camerastream"), systemImage: "video") {
+                    saveCameraStream()
+                }
+                .disabled(cameraAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if externalCamera != nil {
+                    Button(L("Gebruik printercamera"), systemImage: "arrow.uturn.backward") {
+                        saveCameraStream(usePrinterCamera: true)
+                    }
+                }
+                Text(L("Gebruik een RTSP(H.264)- of HTTP(S)-HLS-stream.")).font(.footnote)
+                    .foregroundStyle(.secondary)
+                if let cameraSettingsError {
+                    Text(cameraSettingsError).font(.footnote).foregroundStyle(.red)
+                }
+            }
+        }
+    }
+
+    private func saveCameraStream(usePrinterCamera: Bool = false) {
+        guard !cameraAccount.isEmpty else { return }
+        let stream: ExternalCameraStream?
+        let storedValue: String
+        if usePrinterCamera {
+            stream = nil
+            storedValue = ""
+        } else {
+            guard let configured = ExternalCameraStream(cameraAddress, username: cameraUsername, password: cameraPassword)
+            else {
+                cameraSettingsError = L("Voer een geldige URL voor de camerastream in.")
+                return
+            }
+            guard !configured.username.isEmpty || configured.password.isEmpty else {
+                cameraSettingsError = L("Vul ook de gebruikersnaam van de camera in.")
+                return
+            }
+            guard let encoded = try? JSONEncoder().encode(configured) else {
+                cameraSettingsError = L("De camerastream kon niet worden bewaard.")
+                return
+            }
+            stream = configured
+            storedValue = String(decoding: encoded, as: UTF8.self)
+        }
+
+        guard PrinterCodeStore.save(storedValue, serial: cameraAccount, service: .camera) else {
+            cameraSettingsError = L("De camerastream kon niet worden bewaard.")
+            return
+        }
+        cameraSettingsError = nil
+        applyCameraStream(stream)
+    }
+
+    private func applyCameraStream(_ stream: ExternalCameraStream?) {
+        externalCamera = stream
+        cameraAddress = stream?.url.absoluteString ?? ""
+        cameraUsername = stream?.username ?? ""
+        cameraPassword = stream?.password ?? ""
+        cameraSourceRevision = UUID()
+    }
+
+    private func resetPrinterControls() {
+        assignments = [:]
+        useAMS = false
+        confirmStart = nil
+        confirmStop = false
+        showCamera = false
+        autoPlayDismissed = false
+        snapshot = nil
+        snapshotTime = nil
+        selectedHeater = nil
+        selectedSlot = nil
+        selectedDryer = nil
+        skippedParts.removeAll()
+        showSkipParts = false
+    }
+
+    private func camera(_ status: PrinterStatus) -> some View {
+        let canPlay = externalCamera != nil || usesJPEGCamera || !status.rtspDisabled
+        let live = isActiveTab && scenePhase == .active && canPlay &&
+            (showCamera || (autoPlayCamera && !autoPlayDismissed))
+        let canSnapshot = isActiveTab && scenePhase == .active && !live && canPlay && externalCamera == nil
+        return VStack(spacing: 0) {
+            if connection.isDemo {
+                Label(L("Cameravoorbeeld"), systemImage: "video")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(PrintLANTheme.surface)
+            } else if live, let endpoint = connection.endpoint {
+                PrinterCameraView(endpoint: endpoint, useJPEG: usesJPEGCamera, stream: externalCamera)
+                    .id(CameraSource(serial: endpoint.serial, revision: cameraSourceRevision))
+            } else if let snapshot, externalCamera == nil {
+                ZStack(alignment: .bottomLeading) {
+                    Color.black
+                    Image(uiImage: snapshot)
+                        .resizable()
+                        .scaledToFit()
+                        .accessibilityLabel(L("Stilstaand camerabeeld"))
+                    VStack(alignment: .leading, spacing: 5) {
+                        if let snapshotTime {
+                            Text("Snapshot · \(snapshotTime.formatted(date: .omitted, time: .shortened))")
+                                .font(.caption.weight(.medium))
+                        }
+                        if canPlay {
+                            HStack {
+                                Button(L("Livebeeld"), systemImage: "play.fill") { showCamera = true }
+                                Button(L("Vernieuw snapshot"), systemImage: "arrow.clockwise") { snapshotAttempt += 1 }
+                                    .labelStyle(.iconOnly)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    .padding(9)
+                    .printLANGlassSurface(in: RoundedRectangle(cornerRadius: 12),
+                                          tint: .black.opacity(0.28), fallback: .black.opacity(0.75))
+                    .padding(8)
+                    .environment(\.colorScheme, .dark)
+                }
+            } else {
+                VStack(spacing: 10) {
+                    Image(systemName: "video")
+                        .font(.system(size: 28, weight: .light))
+                        .accessibilityHidden(true)
+                    if canPlay {
+                        Button(L("Bekijk livebeeld"), systemImage: "play.fill") { showCamera = true }
+                            .buttonStyle(.bordered)
+                    } else {
+                        Text(L("LAN-livebeeld staat uit"))
+                            .font(.headline)
+                        Text(displayModel == "Bambu Lab X2D"
+                             ? L("Zet LAN Only Liveview aan via Instellingen → LAN Only op de X2D.")
+                             : L("Zet LAN Only Liveview aan via Instellingen → Algemeen op de printer."))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button(L("Vernieuw status"), systemImage: "arrow.clockwise", action: connection.refresh)
+                            .buttonStyle(.borderless)
+                    }
+                }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .foregroundStyle(.white)
+                .background {
+                    LinearGradient(colors: [Color(white: 0.17), .black],
+                                   startPoint: .topTrailing, endPoint: .bottomLeading)
+                }
+                .environment(\.colorScheme, .dark)
+            }
+        }
+        .task(id: SnapshotRequest(serial: connection.endpoint?.serial,
+                                  enabled: canSnapshot,
+                                  attempt: snapshotAttempt)) {
+            guard canSnapshot, let endpoint = connection.endpoint else { return }
+            await loadSnapshot(endpoint)
+        }
+        .aspectRatio(16 / 9, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(alignment: .topTrailing) {
+            if live {
+                Button(L("Sluit livebeeld"), systemImage: "xmark.circle.fill") {
+                    autoPlayDismissed = true
+                    showCamera = false
+                }
+                    .labelStyle(.iconOnly)
+                    .font(.title2)
+                    .foregroundStyle(.white)
+                    .buttonStyle(.plain)
+                    .frame(width: 44, height: 44)
+                    .printLANGlassSurface(in: Circle(), interactive: true,
+                                          tint: .black.opacity(0.28), fallback: .black.opacity(0.65))
+                    .padding(8)
+                    .environment(\.colorScheme, .dark)
+            }
+        }
+    }
+
+    private struct CameraSource: Hashable {
+        let serial: String
+        let revision: UUID
+    }
+
+    private struct SnapshotRequest: Equatable {
+        let serial: String?
+        let enabled: Bool
+        let attempt: Int
+    }
+
+    private func loadSnapshot(_ endpoint: PrinterLANEndpoint) async {
+        do {
+            if usesJPEGCamera {
+                for try await data in try BambuJPEGCamera.frames(from: endpoint, snapshotOnly: true) {
+                    guard !Task.isCancelled else { return }
+                    if let image = UIImage(data: data) {
+                        snapshot = image
+                        snapshotTime = .now
+                        return
+                    }
+                }
+            } else {
+                for try await picture in try BambuRTSPCamera.pictures(from: endpoint, snapshotOnly: true) {
+                    guard !Task.isCancelled else { return }
+                    let image = await Task.detached(priority: .utility) {
+                        H264CameraDisplay.stillImage(picture)
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    if let image {
+                        snapshot = image
+                        snapshotTime = .now
+                        return
+                    }
+                }
+            }
+        } catch {
+            // Live view can show the detailed error when opened explicitly.
+        }
+    }
+
+    @ViewBuilder
+    private func filamentControls(_ job: PrinterJob) -> some View {
+        if let status = connection.status, !status.amsSlots.isEmpty {
+            Toggle(L("Gebruik AMS"), isOn: $useAMS)
+            if useAMS {
+                ForEach(job.usedFilaments, id: \.self) { index in
+                    let material = job.filamentTypes.indices.contains(index) ? job.filamentTypes[index] : ""
+                    AMSAssignmentPicker(index: index, material: material,
+                                        slots: status.amsSlots, assignments: $assignments,
+                                        allowsExternal: job.canStartWithoutAMS,
+                                        onExternal: { assignments = [:]; useAMS = false })
+                }
+                Button(L("Start met AMS"), systemImage: "play") { confirmStart = job }
+                    .buttonStyle(PrintLANPrimaryButton())
+                    .disabled(!connection.canStartWithAMS(job, assignments: assignments))
+            }
+        }
+        if !useAMS && job.canStartWithoutAMS {
+            Button(L("Start vanaf externe spoel"), systemImage: "play") { confirmStart = job }
+                .buttonStyle(PrintLANPrimaryButton())
+        } else if job.usedFilaments.isEmpty {
+            Text(L("Het filamentverbruik van dit pakket kon niet worden vastgesteld.")).foregroundStyle(.secondary)
+        } else if !useAMS && !job.canStartWithoutAMS {
+            Text(L("Kies AMS-slots voor de gebruikte filamenten.")).foregroundStyle(.secondary)
+        }
+    }
+
+    private var optionsButton: some View {
+        Button {
+            if connection.phase == .connected { connection.refresh() }
+            showSettings = true
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+                .font(.subheadline.weight(.semibold))
+                .frame(width: 44, height: 44)
+                .printLANGlassSurface(in: RoundedRectangle(cornerRadius: 13), interactive: true,
+                                      fallback: PrintLANTheme.surface)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(accent.tint)
+        .accessibilityLabel(L("Opties"))
+    }
+
+    private func dashboard(_ status: PrinterStatus) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        if connection.isDemo {
+                            deviceName
+                        } else {
+                            printerSwitcher {
+                                HStack(spacing: 4) {
+                                    deviceName
+                                    Image(systemName: "chevron.down")
+                                        .font(.caption2.weight(.semibold))
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .accessibilityHint(L("Wissel van printer of voeg er een toe"))
+                        }
+                        statusLabel(status)
+                    }
+                    if let file = status.file, !file.isEmpty {
+                        Text(file)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .accessibilityLabel(Text(file))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                optionsButton
+            }
+            if let feedback = connection.stopFeedback {
+                Label(feedback.message, systemImage: feedback == .waiting ? "clock" :
+                    feedback == .ended ? "checkmark.circle" : "exclamationmark.triangle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(feedback == .ended ? PrintLANTheme.status :
+                        feedback == .waiting ? Color.secondary : Color.red)
+                if feedback == .rejected { PrinterLANHelpLink().font(.footnote) }
+            }
+            printerDiagnostics(status)
+            if status.isPrinting || status.isPaused { printProgress(status) }
+            camera(status)
+            if status.isPrinting || status.isPaused { printActions(status) }
+            filamentAndTemperatures(status)
+            if let message = connection.bedTemperatureMessage {
+                Text(message).font(.footnote).foregroundStyle(.secondary)
+                if let rejection = connection.bedTemperatureRejection {
+                    PrinterReplyDetails(rejection: rejection)
+                }
+            }
+            TimelineView(.periodic(from: .now, by: 5)) { context in
+                if !connection.isDemo, context.date.timeIntervalSince(status.updatedAt) >= 30 {
+                    Text(L("Status ouder dan 30 seconden. Vernieuw voor bediening."))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var diagnosticsLogLink: some View {
+        NavigationLink {
+            let entries = connection.diagnosticLog(for: connection.endpoint?.serial ?? serial)
+            List {
+                if entries.isEmpty {
+                    ContentUnavailableView(L("Geen printermeldingen"), systemImage: "list.bullet.clipboard")
+                } else {
+                    ForEach(entries) { entry in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(diagnosticTitle(entry.diagnostic.severity))
+                                .font(.subheadline.weight(.semibold))
+                            if let text = diagnosticMessage(entry.diagnostic, deviceType: diagnosticDeviceType) {
+                                Text(text).font(.footnote)
+                            }
+                            Text(entry.diagnostic.displayCode)
+                                .font(.footnote.monospaced())
+                                .textSelection(.enabled)
+                            Text(entry.firstSeen, format: .dateTime.day().month().hour().minute())
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(L("Diagnoselogboek"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
+        } label: {
+            Label(L("Diagnoselogboek"), systemImage: "list.bullet.clipboard")
+        }
+    }
+
+    private var diagnosticDeviceType: String {
+        connection.isDemo ? "20P" : String((connection.endpoint?.serial ?? serial).prefix(3))
+    }
+
+    @ViewBuilder
+    private func printerDiagnostics(_ status: PrinterStatus) -> some View {
+        let deviceType = diagnosticDeviceType
+        let unconfirmed = status.unconfirmedDiagnostics(deviceType: deviceType)
+        let detailIDs = Set(unconfirmed.map(\.id))
+        let current = status.diagnostics.filter { !detailIDs.contains($0.id) }
+        let diagnostics = current.compactMap { issue -> (issue: PrinterDiagnostic, message: String)? in
+            guard status.showsDiagnostic(issue), let message = diagnosticMessage(issue, deviceType: deviceType)
+            else { return nil }
+            return (issue, message)
+        }
+        let details = unconfirmed.compactMap { issue -> (issue: PrinterDiagnostic, message: String)? in
+            guard status.showsDiagnostic(issue), let message = diagnosticMessage(issue, deviceType: deviceType)
+            else { return nil }
+            return (issue, message)
+        }
+        let lastCleared = status.lastClearedDiagnostic.flatMap { issue -> (issue: PrinterDiagnostic, message: String)? in
+            guard status.showsDiagnostic(issue, historical: true),
+                  let message = diagnosticMessage(issue, deviceType: deviceType) else { return nil }
+            return (issue, message)
+        }
+        if !diagnostics.isEmpty {
+            VStack(alignment: .leading, spacing: 9) {
+                ForEach(diagnostics, id: \.issue.id) { row in
+                    let issue = row.issue
+                    let title = issue.isHMS ? diagnosticTitle(issue.severity) : L("Actieve printfout")
+                    let tint: Color = issue.severity == .error ? .red : issue.severity == .warning ? .orange : accent.tint
+                    diagnosticCodeDisclosure(issue) {
+                        HStack(alignment: .top, spacing: 9) {
+                            Image(systemName: issue.severity == .information ? "info.circle" : "exclamationmark.triangle")
+                                .foregroundStyle(tint)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(row.message)
+                                    .font(.subheadline.weight(.semibold))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(title).font(.caption.weight(.medium)).foregroundStyle(tint)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(PrintLANTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+        } else if status.isPaused {
+            if current.isEmpty {
+                Text(L("De printer meldt geen reden voor deze pauze."))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else if current.contains(where: {
+                status.showsDiagnostic($0) && diagnosticMessage($0, deviceType: deviceType) == nil
+            }) {
+                diagnosticsLogLink.font(.footnote)
+            }
+        }
+        if !details.isEmpty || lastCleared != nil {
+            DisclosureGroup(L("Overige printermeldingen")) {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(details, id: \.issue.id) { row in
+                        let issue = row.issue
+                        let label = issue.isCommandVerificationFailure ? L("Laatste verificatiefout") :
+                            status.resumedAfter(issue) ? L("Print hervat") : L("Nog gemeld, activiteit onbekend")
+                        diagnosticDetail(issue, message: row.message, label: label)
+                    }
+                    if let lastCleared {
+                        diagnosticDetail(lastCleared.issue, message: lastCleared.message, label: L("Niet meer gemeld"))
+                    }
+                }
+                .padding(.top, 6)
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func diagnosticDetail(_ issue: PrinterDiagnostic, message: String, label: String) -> some View {
+        diagnosticCodeDisclosure(issue) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(label).font(.caption.weight(.semibold))
+                Text(message).font(.footnote)
+            }
+        }
+    }
+
+    private func diagnosticMessage(_ issue: PrinterDiagnostic, deviceType: String) -> String? {
+        if issue.isCommandVerificationFailure {
+            return L("De printer kon een opdracht niet verifiëren. Gebruik het printerscherm of Bambu Studio.")
+        }
+        if issue.isForeignObjectAlert {
+            return L("De printer meldt een probleem met de detectie van vreemde voorwerpen.")
+        }
+        if deviceType == "20P", issue.code == "0501040000030002" {
+            return L("De Z-assen zijn toe aan smering.")
+        }
+        return nil
+    }
+
+    private func diagnosticCodeDisclosure<Label: View>(
+        _ issue: PrinterDiagnostic, @ViewBuilder label: () -> Label
+    ) -> some View {
+        HStack(alignment: .top, spacing: 4) {
+            DisclosureGroup {
+                Text(issue.displayCode)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                if issue.isCommandVerificationFailure { PrinterLANHelpLink().font(.footnote) }
+            } label: {
+                label()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            dismissMessageButton { connection.dismissDiagnostic(issue) }
+        }
+    }
+
+    private func dismissMessageButton(action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(L("Melding verbergen"))
+        .accessibilityHint(L("Verbergt deze melding in Madake."))
+    }
+
+    private func diagnosticTitle(_ severity: PrinterDiagnostic.Severity) -> String {
+        switch severity {
+        case .error: L("Printerfout")
+        case .warning: L("Printerwaarschuwing")
+        case .information: L("Printermelding")
+        }
+    }
+
+    private enum FilamentPoint: Hashable {
+        case amsOutlet(Int)
+        case nozzle(PrinterHeater)
+    }
+
+    private struct FilamentAnchors: PreferenceKey {
+        static var defaultValue: [FilamentPoint: Anchor<CGPoint>] { [:] }
+
+        static func reduce(value: inout [FilamentPoint: Anchor<CGPoint>], nextValue: () -> [FilamentPoint: Anchor<CGPoint>]) {
+            value.merge(nextValue()) { _, new in new }
+        }
+    }
+
+    private struct FilamentRoute {
+        let slot: PrinterAMSSlot
+        let nozzle: PrinterHeater
+    }
+
+    private func filamentAndTemperatures(_ status: PrinterStatus) -> some View {
+        let routes = routesToNozzles(status)
+        let amsRoutes = routes.filter { !$0.slot.isExternal }
+        let externalByNozzle = Dictionary(routes.filter { $0.slot.isExternal }.map { ($0.nozzle, $0.slot) },
+                                          uniquingKeysWith: { first, _ in first })
+        let unattachedSpools = status.externalSpools.filter { spool in
+            !externalByNozzle.values.contains { $0.id == spool.id }
+        }
+        let destinations = Dictionary(grouping: amsRoutes, by: { $0.slot.id })
+            .mapValues { $0.map(\.nozzle) }
+        let lastAMS = status.amsUnits.compactMap(\.unitID).max()
+        let sideRoutes = amsRoutes.filter { $0.slot.unit != lastAMS }
+        let gutter: CGFloat = sideRoutes.isEmpty ? 0 : (amsRoutes.count > 1 ? 12 : 8)
+
+        return VStack(spacing: 10) {
+            if !status.amsUnits.isEmpty {
+                spoolOverview(status, destinations: destinations)
+                    .padding(.trailing, gutter)
+            }
+            temperatures(status, externalByNozzle: externalByNozzle)
+                .padding(.top, amsRoutes.count > 1 ? 6 : 0)
+            if !unattachedSpools.isEmpty {
+                externalSpoolOverview(unattachedSpools, showLocation: status.externalSpools.count > 1)
+            }
+        }
+        .overlayPreferenceValue(FilamentAnchors.self) { anchors in
+            GeometryReader { geometry in
+                Canvas { context, size in
+                    for (index, route) in amsRoutes.enumerated() {
+                        guard let outlet = anchors[.amsOutlet(route.slot.unit)],
+                              let nozzle = anchors[.nozzle(route.nozzle)] else { continue }
+                        let start = geometry[outlet]
+                        let end = geometry[nozzle]
+                        let path = Path { path in
+                            path.move(to: start)
+                            if route.slot.unit == lastAMS {
+                                let trackY = (start.y + end.y) / 2 - CGFloat(index) * 3
+                                let direction: CGFloat = end.x < start.x ? -1 : 1
+                                let radius = max(0, min(4, abs(end.x - start.x) / 2, trackY - start.y, end.y - trackY))
+                                path.addLine(to: CGPoint(x: start.x, y: trackY - radius))
+                                path.addQuadCurve(to: CGPoint(x: start.x + direction * radius, y: trackY),
+                                                  control: CGPoint(x: start.x, y: trackY))
+                                path.addLine(to: CGPoint(x: end.x - direction * radius, y: trackY))
+                                path.addQuadCurve(to: CGPoint(x: end.x, y: trackY + radius),
+                                                  control: CGPoint(x: end.x, y: trackY))
+                                path.addLine(to: end)
+                            } else {
+                                let lane = size.width - 3 - CGFloat(index) * 5
+                                let sourceY = start.y + 12
+                                let destinationY = end.y - 5 - CGFloat(index) * 4
+                                path.addLine(to: CGPoint(x: start.x, y: sourceY))
+                                path.addLine(to: CGPoint(x: lane, y: sourceY))
+                                path.addLine(to: CGPoint(x: lane, y: destinationY))
+                                path.addLine(to: CGPoint(x: end.x, y: destinationY))
+                                path.addLine(to: end)
+                            }
+                        }
+                        context.stroke(path, with: .color(accent.tint),
+                                       style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func routesToNozzles(_ status: PrinterStatus) -> [FilamentRoute] {
+        let slots = status.amsSlots + status.externalSpools
+        if status.hasPerToolSlotReport {
+            return status.loadedSlotsByTool.keys.sorted(by: >).compactMap { tool in
+                guard let slot = slots.first(where: { $0.id == status.loadedSlotsByTool[tool] }) else { return nil }
+                if status.toolTemperatures[tool] != nil {
+                    return FilamentRoute(slot: slot, nozzle: .nozzle(tool))
+                }
+                if !PrinterConnection.supportsTwoTools(displayModel), status.toolTemperatures.isEmpty, status.nozzle != nil {
+                    return FilamentRoute(slot: slot, nozzle: .nozzle(nil))
+                }
+                return nil
+            }
+        }
+        guard !PrinterConnection.supportsTwoTools(displayModel),
+              let slot = slots.first(where: { $0.id == status.currentLegacySlot })
+        else { return [] }
+        if status.toolTemperatures.count == 1, let tool = status.toolTemperatures.keys.first {
+            return [FilamentRoute(slot: slot, nozzle: .nozzle(tool))]
+        }
+        return status.toolTemperatures.isEmpty && status.nozzle != nil
+            ? [FilamentRoute(slot: slot, nozzle: .nozzle(nil))] : []
+    }
+
+    private func printProgress(_ status: PrinterStatus) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { progressLabels(status) }
+                VStack(alignment: .leading, spacing: 3) { progressLabels(status) }
+            }
+            if let progress = status.progress {
+                ProgressView(value: Double(progress), total: 100)
+                    .accessibilityLabel(L("Printvoortgang"))
+                    .accessibilityValue(String(format: L("%@ procent"), String(progress)))
+            }
+        }
+        .font(.caption.monospacedDigit())
+    }
+
+    @ViewBuilder
+    private func progressLabels(_ status: PrinterStatus) -> some View {
+        if let progress = status.progress {
+            Text("\(progress)%").font(.subheadline.monospacedDigit().weight(.semibold))
+        }
+        if let minutes = status.minutesRemaining {
+            Text(String(format: L("%@ resterend"), remainingTime(minutes)))
+                .foregroundStyle(.secondary)
+            if status.isPrinting {
+                Text(String(format: L("Verwacht klaar %@"), finishTime(minutes, from: status.remainingReportedAt)))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func printActions(_ status: PrinterStatus) -> some View {
+        TimelineView(.periodic(from: .now, by: 5)) { context in
+            let stale = !connection.isDemo && context.date.timeIntervalSince(status.updatedAt) >= 30
+            let columns = Array(repeating: GridItem(.flexible(), spacing: 6),
+                                count: dynamicTypeSize.isAccessibilitySize ? 2 : 4)
+            LazyVGrid(columns: columns, spacing: 6) {
+                Button {
+                    connection.send(status.isPaused ? .resume : .pause)
+                } label: {
+                    actionLabel(status.isPaused ? L("Hervat") : L("Pauze"),
+                                icon: status.isPaused ? "play.fill" : "pause.fill")
+                }
+                .disabled(stale)
+                Button { showSkipParts = true } label: {
+                    actionLabel(L("Onderdelen overslaan"), icon: "forward")
+                }
+                Button(role: .destructive) { confirmStop = true } label: {
+                    actionLabel(L("Stop"), icon: "stop.fill")
+                }
+                .tint(.red)
+                .disabled(stale || connection.stopFeedback == .waiting)
+                Menu {
+                    ForEach(PrinterSpeed.allCases, id: \.rawValue) { option in
+                        Button {
+                            connection.setSpeed(option)
+                        } label: {
+                            if status.speed == option {
+                                Label(option.label, systemImage: "checkmark")
+                            } else {
+                                Text(option.label)
+                            }
+                        }
+                    }
+                } label: {
+                    actionLabel(status.speed?.label ?? L("Snelheid"), icon: "speedometer")
+                }
+                .accessibilityLabel(L("Printsnelheid"))
+                .accessibilityValue(status.speed?.label ?? L("Onbekend"))
+                .disabled(stale || !status.isPrinting || status.speed == nil)
+            }
+            .printLANGlassControls()
+            .buttonBorderShape(.roundedRectangle(radius: 12))
+        }
+    }
+
+    private func actionLabel(_ title: String, icon: String) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: icon).font(.subheadline.weight(.semibold))
+            Text(title).font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .accessibilityElement(children: .combine)
+    }
+
+    private struct DryerSelection: Identifiable {
+        let id: Int
+    }
+
+    private func externalSpoolOverview(_ spools: [PrinterAMSSlot], showLocation: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L("Externe spoelen"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(spools) { spool in
+                Button {
+                    selectedSlot = spool
+                } label: {
+                    HStack(spacing: 10) {
+                        externalSwatch(spool)
+                            .frame(width: 23, height: 30)
+                        Text(showLocation ? spool.shortLocation : L("Externe spoel"))
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Text(spool.material.isEmpty ? L("Stel filament in") : spool.material)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tint)
+                            .accessibilityHidden(true)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(PrintLANTheme.surface, in: RoundedRectangle(cornerRadius: 13))
+    }
+
+    private func externalSwatch(_ spool: PrinterAMSSlot) -> some View {
+        RoundedRectangle(cornerRadius: 5)
+            .fill(spool.color.flatMap(Color.init(filamentHex:)) ?? .secondary.opacity(0.25))
+            .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.primary.opacity(0.2)) }
+            .accessibilityHidden(true)
+    }
+
+    private func attachedExternalSpool(_ spool: PrinterAMSSlot, nozzle: PrinterHeater) -> some View {
+        Button {
+            selectedSlot = spool
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(L("Externe spoel"))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    externalSwatch(spool)
+                        .frame(width: 12, height: 16)
+                    Text(spool.material.isEmpty ? "—" : spool.material)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.horizontal, 8)
+            .background(PrintLANTheme.surface, in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(spool.label)
+        .accessibilityValue([nozzle.title, spool.material].filter { !$0.isEmpty }.joined(separator: ", "))
+    }
+
+    private func spoolOverview(_ status: PrinterStatus, destinations: [Int: [PrinterHeater]]) -> some View {
+        let units = status.amsUnits.sorted { ($0.unitID ?? 0) < ($1.unitID ?? 0) }
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 10))
+        return VStack(spacing: 8) {
+            ForEach(units, id: \.id) { data in
+                if let unit = data.unitID {
+                    let heading = unit >= 128 ? "AMS HT" : "AMS"
+                    let displayNumber = unit >= 128 ? unit - 127 : unit + 1
+                    let slots = status.amsSlots.filter { $0.unit == unit }
+                    layout {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(units.count > 1 ? "\(heading) \(displayNumber)" : heading)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityAddTraits(.isHeader)
+                            if data.canDry {
+                                Button { selectedDryer = DryerSelection(id: unit) } label: {
+                                    HStack(spacing: 4) {
+                                        AMSClimateReadings(unit: data, stacked: true)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.weight(.semibold))
+                                            .accessibilityHidden(true)
+                                    }
+                                    .frame(minHeight: 44, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(accent.tint)
+                                .accessibilityHint(L("Opent de droogbediening."))
+                            } else {
+                                AMSClimateReadings(unit: data, stacked: true)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(minWidth: 70, alignment: .leading)
+                        .layoutPriority(1)
+                        let count = unit >= 128 ? 1 : 4
+                        let loaded = status.loadedFilamentSlots
+                        VStack(spacing: 2) {
+                            HStack(spacing: 4) {
+                                ForEach(0..<count, id: \.self) { position in
+                                    let slot = slots.first { $0.slot == position }
+                                    spoolTile(slot, position: position, loaded: slot.map { loaded.contains($0.id) } == true,
+                                              destinations: slot.flatMap { destinations[$0.id] } ?? [])
+                                }
+                            }
+                            let current = slots.filter { loaded.contains($0.id) }
+                            let extendsToNozzle = current.contains { destinations[$0.id] != nil }
+                            filamentRoutes(count: count, activePositions: Set(current.map(\.slot)),
+                                           extendsToNozzle: extendsToNozzle)
+                                .anchorPreference(key: FilamentAnchors.self, value: .bottom) { [.amsOutlet(unit): $0] }
+                        }
+                        .frame(maxWidth: unit >= 128 ? 64 : .infinity)
+                        if unit >= 128 { Spacer(minLength: 0) }
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(PrintLANTheme.surface, in: RoundedRectangle(cornerRadius: 13))
+                }
+            }
+        }
+    }
+
+    private func filamentRoutes(count: Int, activePositions: Set<Int>, extendsToNozzle: Bool) -> some View {
+        Canvas { context, size in
+            let cell = (size.width - CGFloat(count - 1) * 4) / CGFloat(count)
+            guard cell > 0 else { return }
+            let outlet = CGPoint(x: size.width / 2, y: size.height - 4)
+            let stroke = StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+            let positions = Array(0..<count)
+            for position in positions.filter({ !activePositions.contains($0) }) + positions.filter({ activePositions.contains($0) }) {
+                let x = cell / 2 + CGFloat(position) * (cell + 4)
+                let line = Path { path in
+                    path.move(to: CGPoint(x: x, y: 1))
+                    path.addQuadCurve(to: CGPoint(x: x + (outlet.x - x) * 0.1, y: outlet.y),
+                                      control: CGPoint(x: x, y: outlet.y))
+                    path.addLine(to: outlet)
+                }
+                let active = activePositions.contains(position)
+                context.stroke(line, with: .color(active ? accent.tint : .secondary.opacity(0.35)),
+                               style: active ? StrokeStyle(lineWidth: 1.9, lineCap: .round) : stroke)
+            }
+            let port = CGRect(x: outlet.x - 2, y: outlet.y - 2, width: 4, height: 4)
+            context.fill(Path(ellipseIn: port), with: .color(activePositions.isEmpty ? .secondary : accent.tint))
+            if extendsToNozzle {
+                let stem = Path { path in
+                    path.move(to: outlet)
+                    path.addLine(to: CGPoint(x: outlet.x, y: size.height))
+                }
+                context.stroke(stem, with: .color(accent.tint), style: StrokeStyle(lineWidth: 1.65, lineCap: .round))
+            }
+        }
+        .frame(height: 15)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func spoolTile(_ slot: PrinterAMSSlot?, position: Int, loaded: Bool, destinations: [PrinterHeater]) -> some View {
+        let paint = slot?.color.flatMap(Color.init(filamentHex:)) ?? .secondary
+        let remaining = slot?.remainingPercent
+        let tile = VStack(spacing: 3) {
+            Text(String(position + 1))
+                .font(.caption2.weight(.bold).monospacedDigit())
+                .foregroundStyle(loaded ? accent.tint : .secondary)
+                .accessibilityHidden(true)
+            ZStack {
+                ZStack(alignment: .bottom) {
+                    RoundedRectangle(cornerRadius: 9)
+                        .fill(paint.opacity(slot == nil ? 0.08 : 0.23))
+                    if slot != nil {
+                        Rectangle().fill(paint)
+                            .frame(height: 56 * CGFloat(remaining ?? 100) / 100)
+                    }
+                }
+                VStack(spacing: 2) {
+                    Text(slot?.material ?? "—")
+                        .font(.caption2.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.64)
+                    if let remaining {
+                        Text("\(remaining)%")
+                            .font(.caption2.monospacedDigit())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.65)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .foregroundStyle(slot == nil ? Color.secondary : .white)
+                .shadow(color: .black.opacity(slot == nil ? 0 : 0.6), radius: 1, y: 1)
+                .padding(.horizontal, 3)
+                .padding(.vertical, 3)
+                .background(.black.opacity(slot == nil ? 0 : 0.38), in: RoundedRectangle(cornerRadius: 5))
+                .padding(.horizontal, 1)
+            }
+            .frame(width: 42, height: 56)
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9)
+                    .strokeBorder(loaded ? accent.tint : .primary.opacity(0.18), lineWidth: loaded ? 2 : 1)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .contentShape(Rectangle())
+        if let slot {
+            Button { selectedSlot = slot } label: { tile }
+                .buttonStyle(.plain)
+                .accessibilityLabel(slot.label)
+                .accessibilityValue((destinations.map(\.title) + [
+                    loaded && destinations.isEmpty ? L("Geladen") : nil,
+                    remaining.map { String(format: L("%@ procent resterend"), String($0)) }
+                ].compactMap { $0 }).joined(separator: ", "))
+                .accessibilityHint(L("Opent de opties van dit AMS-slot."))
+        } else {
+            tile.accessibilityLabel(L("Leeg slot") + " " + String(position + 1))
+        }
+    }
+
+    private func remainingTime(_ minutes: Int) -> String {
+        if minutes < 60 { return "\(minutes) min" }
+        return String(format: L("%@ u %@ min"), String(minutes / 60), String(minutes % 60))
+    }
+
+    private func finishTime(_ minutes: Int, from date: Date) -> String {
+        let finish = date.addingTimeInterval(Double(minutes) * 60)
+        return finish.formatted(date: Calendar.current.isDateInToday(finish) ? .omitted : .abbreviated,
+                                time: .shortened)
+    }
+
+    private var deviceName: some View {
+        let name = displayModel.isEmpty ? "Bambu-printer" : displayModel.replacingOccurrences(of: "Bambu Lab ", with: "")
+        let hasMatchingModels = !connection.isDemo && savedPrinters.filter { $0.model == model }.count > 1
+        let suffix = connection.endpoint?.serial.suffix(4)
+        return Text(hasMatchingModels ? name + (suffix.map { " · " + $0 } ?? "") : name)
+            .font(.headline.weight(.bold))
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func statusLabel(_ status: PrinterStatus) -> some View {
+        Label {
+            Text(status.stateLabel)
+                .font(.subheadline.weight(.semibold))
+        } icon: {
+            Image(systemName: status.isPaused ? "pause.fill" : "circle.fill")
+                .font(.caption2)
+        }
+        .labelStyle(.titleAndIcon)
+        .foregroundStyle(status.isPrinting || status.isReadyForNewJob ? PrintLANTheme.status : accent.tint)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private struct HeaterSelection: Identifiable {
+        let heater: PrinterHeater
+        let target: Int?
+        var id: PrinterHeater { heater }
+    }
+
+    private func temperatures(_ status: PrinterStatus, externalByNozzle: [PrinterHeater: PrinterAMSSlot]) -> some View {
+        let nozzleCount = status.toolTemperatures.isEmpty ? (status.nozzle == nil ? 0 : 1) : status.toolTemperatures.count
+        let count = nozzleCount + (status.chamber == nil ? 0 : 1) + (status.bed == nil ? 0 : 1)
+        let columns: [GridItem]
+        if dynamicTypeSize.isAccessibilitySize {
+            columns = [GridItem(.flexible(), spacing: 6, alignment: .top)]
+        } else if count > 4 || count == 0 {
+            columns = [GridItem(.adaptive(minimum: 88), spacing: 6, alignment: .top)]
+        } else {
+            columns = Array(repeating: GridItem(count == 4 ? .flexible() : .fixed(88), spacing: 6, alignment: .top),
+                            count: count)
+        }
+        return LazyVGrid(columns: columns, alignment: .center, spacing: 6) {
+            if let chamber = status.chamber {
+                let adjustable = displayModel == "Bambu Lab X2D" || displayModel.hasPrefix("Bambu Lab H2")
+                temperatureTile(adjustable ? .chamber : nil, title: L("Kamer"), current: chamber,
+                                target: status.targets[.chamber])
+            }
+            if status.toolTemperatures.isEmpty, let nozzle = status.nozzle {
+                nozzleTile(.nozzle(nil), current: nozzle, target: status.targets[.nozzle(nil)],
+                           externalSpool: externalByNozzle[.nozzle(nil)])
+            } else {
+                ForEach(status.toolTemperatures.keys.sorted(by: >), id: \.self) { tool in
+                    if let reading = status.toolTemperatures[tool] {
+                        nozzleTile(.nozzle(tool), current: Double(reading.current), target: reading.target,
+                                   externalSpool: externalByNozzle[.nozzle(tool)])
+                    }
+                }
+            }
+            if let bed = status.bed {
+                temperatureTile(.bed, title: L("Bed"), current: bed, target: status.targets[.bed])
+            }
+        }
+    }
+
+    private func nozzleTile(_ nozzle: PrinterHeater, current: Double, target: Int?, externalSpool: PrinterAMSSlot?) -> some View {
+        VStack(spacing: 0) {
+            temperatureTile(nozzle, title: nozzle.title, current: current, target: target)
+            if let externalSpool {
+                Capsule()
+                    .fill(accent.tint)
+                    .frame(width: 2, height: 8)
+                    .accessibilityHidden(true)
+                attachedExternalSpool(externalSpool, nozzle: nozzle)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func temperatureTile(_ heater: PrinterHeater?, title: String, current: Double, target: Int?) -> some View {
+        let value = current.formatted(.number.precision(.fractionLength(0)))
+        let tile = VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(title).lineLimit(1).minimumScaleFactor(0.75)
+                if heater != nil {
+                    Spacer(minLength: 0)
+                    Image(systemName: "pencil").accessibilityHidden(true)
+                }
+            }
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(.secondary)
+            Text(target.map { "\(value)/\($0)°" } ?? "\(value)°")
+                .font(.subheadline.monospacedDigit().weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(PrintLANTheme.surface, in: RoundedRectangle(cornerRadius: 9))
+        .accessibilityElement(children: .combine)
+        if let heater {
+            Button { selectedHeater = HeaterSelection(heater: heater, target: target) } label: { tile }
+                .buttonStyle(.plain)
+                .anchorPreference(key: FilamentAnchors.self, value: .top) { [.nozzle(heater): $0] }
+        } else {
+            tile
+        }
+    }
+
+    @ViewBuilder
+    private func settings(_ status: PrinterStatus) -> some View {
+        if !status.lights.isEmpty || (status.isPrinting && status.speed != nil) {
+            Section(L("Bediening")) {
+                ForEach(status.lights) { light in
+                    Toggle(isOn: Binding(get: { light.isOn }, set: { connection.setLight(light, enabled: $0) })) {
+                        Label(light.node == "work_light" ? L("Werklamp") : L("Kamerlamp"), systemImage: "lightbulb")
+                    }
+                }
+                if let speed = status.speed, status.isPrinting {
+                    Picker(L("Printsnelheid"), selection: Binding(get: { speed }, set: connection.setSpeed)) {
+                        ForEach(PrinterSpeed.allCases, id: \.rawValue) { option in
+                            Text(option.label).tag(option)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func climateSettings(_ status: PrinterStatus) -> some View {
+        Section(L("Temperaturen")) {
+            if !status.toolTemperatures.isEmpty {
+                ForEach(status.toolTemperatures.keys.sorted(by: >), id: \.self) { tool in
+                    if let reading = status.toolTemperatures[tool] {
+                        temperatureControl(.nozzle(tool), target: reading.target, current: reading.current)
+                    }
+                }
+            } else if let nozzle = status.nozzle, (0...500).contains(nozzle) {
+                temperatureControl(.nozzle(nil), target: status.targets[.nozzle(nil)], current: Int(nozzle))
+                if PrinterConnection.supportsTwoTools(displayModel) {
+                    Text(L("De printer meldt nog geen temperatuur per toolhead."))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            if status.bed != nil { temperatureControl(.bed, target: status.targets[.bed]) }
+            if let chamber = status.chamber {
+                if displayModel == "Bambu Lab X2D" || displayModel.hasPrefix("Bambu Lab H2") {
+                    temperatureControl(.chamber, target: status.targets[.chamber])
+                } else {
+                    LabeledContent(L("Kamer"), value: "\(Int(chamber)) °C")
+                }
+            }
+        }
+        if !status.fans.isEmpty {
+            Section(L("Ventilatoren")) {
+                ForEach(PrinterFan.allCases.filter { status.fans[$0] != nil }, id: \.rawValue) { fan in
+                    NavigationLink {
+                        PrinterValueEditor(title: fan.title, unit: "%", initial: status.fans[fan],
+                                           limit: 100, step: 5) { connection.setFan(fan, percent: $0) }
+                    } label: {
+                        LabeledContent(fan.title, value: status.fans[fan].map { "\($0)%" } ?? "—")
+                    }
+                }
+            }
+        }
+    }
+
+    private func temperatureControl(_ heater: PrinterHeater, target: Int?, current: Int? = nil) -> some View {
+        NavigationLink {
+            PrinterValueEditor(title: heater.title, unit: "°C", initial: target,
+                               limit: heater.max, step: 5) { connection.setTemperature(heater, degrees: $0, model: displayModel) }
+        } label: {
+            let values = [current.map(String.init), target.map(String.init)].compactMap { $0 }
+            LabeledContent(heater.title, value: values.isEmpty ? "—" : values.joined(separator: " / ") + " °C")
+        }
+    }
+
+    @ViewBuilder
+    private func amsSettings(_ status: PrinterStatus) -> some View {
+        ForEach(status.amsUnits, id: \.id) { unit in
+            if let id = unit.unitID {
+                let slots = status.amsSlots.filter { $0.unit == id }
+                Section(id >= 128 ? "AMS HT \(id - 127)" : "AMS \(id + 1)") {
+                    if let scan = unit.tray_read_option?.value {
+                        Toggle(L("Scan nieuwe spoelen"), isOn: Binding(get: { scan },
+                            set: { connection.setAMSScan(unit: id, enabled: $0) }))
+                            .disabled(!status.isReadyForNewJob)
+                    } else {
+                        unknownSettingRow(L("Scan nieuwe spoelen"))
+                    }
+                    if unit.canDry {
+                        NavigationLink {
+                            AMSDryerEditor(connection: connection, unit: id)
+                        } label: {
+                            Label(L("Filament drogen"), systemImage: "humidity")
+                        }
+                    } else {
+                        Label(L("Geen ondersteunde droger gemeld"), systemImage: "humidity")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(slots) { slot in
+                        NavigationLink {
+                            AMSFilamentEditor(connection: connection, slot: slot)
+                        } label: {
+                            AMSSpoolLabel(slot: slot)
+                        }
+                    }
+                    if !status.isReadyForNewJob {
+                        Text(L("Spoelinstellingen zijn beschikbaar zodra de printer gereed is."))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+
+}
+
+
+private struct MadakeLegalText: View {
+    let title: String
+    let filename: String
+    var folder = "Legal"
+
+    var body: some View {
+        ScrollView {
+            if let url = Bundle.main.url(forResource: filename, withExtension: nil, subdirectory: folder),
+               let data = try? Data(contentsOf: url) {
+                Text(verbatim: String(decoding: data, as: UTF8.self))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding()
+            }
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private enum PrinterCodeStore {
+    enum Service: String {
+        case accessCode = "nl.printlan.printer-lan"
+        case camera = "nl.printlan.printer-camera"
+    }
+
+    private static func query(serial: String, service: Service) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service.rawValue,
+            kSecAttrAccount as String: serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        ]
+    }
+
+    static func read(serial: String, service: Service = .accessCode) -> String {
+        var request = query(serial: serial, service: service)
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return "" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func save(_ code: String, serial: String, service: Service = .accessCode) -> Bool {
+        let request = query(serial: serial, service: service)
+        if service == .camera, code.isEmpty {
+            let status = SecItemDelete(request as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
+        let data = Data(code.utf8)
+        let status = SecItemUpdate(request as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status != errSecItemNotFound { return status == errSecSuccess }
+        var item = request
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+}
+
+
+private struct PrinterValueEditor: View {
+    let title: String
+    let unit: String
+    let initial: Int?
+    let limit: Int
+    let step: Int
+    let apply: (Int) -> Void
+    @State private var input = ""
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Form {
+            TextField(unit, text: $input).keyboardType(.numberPad)
+            Stepper(L("Waarde") + " " + input + " " + unit, onIncrement: { adjust(step) },
+                    onDecrement: { adjust(-step) })
+            Button(L("Toepassen"), systemImage: "checkmark") {
+                guard let value = Int(input), (0...limit).contains(value) else { return }
+                apply(value)
+                dismiss()
+            }
+            .disabled(Int(input).map { !(0...limit).contains($0) } ?? true)
+        }
+        .navigationTitle(title)
+        .onAppear { input = initial.map(String.init) ?? "" }
+    }
+
+    private func adjust(_ amount: Int) { input = String(min(limit, max(0, (Int(input) ?? 0) + amount))) }
+}
+
+private struct PrinterScrollBoundary: UIViewRepresentable {
+    final class Marker: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { return }
+            var ancestor = superview
+            while let view = ancestor {
+                if let scroll = view as? UIScrollView {
+                    if #available(iOS 17.4, *) { scroll.bouncesVertically = false }
+                    else { scroll.bounces = false }
+                    return
+                }
+                ancestor = view.superview
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> Marker { Marker() }
+    func updateUIView(_ uiView: Marker, context: Context) {}
+}
+
+private struct PrinterLANHelpLink: View {
+    var body: some View {
+        NavigationLink {
+            List {
+                Section(L("Verbind via LAN")) {
+                    Label(L("Open op de X2D Instellingen → LAN Only en schakel LAN Only in."),
+                          systemImage: "1.circle")
+                    Label(L("Zorg dat je iPhone de printer kan bereiken. Noteer IP en Access Code uit het LAN Only-menu."),
+                          systemImage: "2.circle")
+                    Label(L("Ga op de X2D naar Instellingen → Device and Serial Number. Gebruik het nummer bij Bambu Lab X2D."),
+                          systemImage: "3.circle")
+                    Label(L("Open de tab Printer in Madake, kies je printermodel, vul deze gegevens in en tik op Verbind."),
+                          systemImage: "4.circle")
+                }
+            }
+            .navigationTitle(L("Hulp bij LAN-bediening"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
+        } label: {
+            Label(L("Hulp bij LAN-bediening"), systemImage: "questionmark.circle")
+        }
+    }
+}
+
+private struct PrinterReplyDetails: View {
+    let rejection: PrinterConnection.CommandRejection
+
+    var body: some View {
+        DisclosureGroup(L("Reactie van de printer")) {
+            VStack(alignment: .leading, spacing: 4) {
+                if let reason = rejection.reason { Text(verbatim: reason) }
+                if let code = rejection.code {
+                    Text(String(format: L("Foutcode %@"), String(code)))
+                }
+                if let result = rejection.result {
+                    Text(String(format: L("Resultaat %@"), result))
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+        }
+    }
+}
+
+private struct AMSFilamentEditor: View {
+    @ObservedObject var connection: PrinterConnection
+    let slot: PrinterAMSSlot
+
+    private var canEdit: Bool {
+        connection.status?.isReadyForNewJob == true &&
+            (slot.isExternal ? connection.status?.externalSpools : connection.status?.amsSlots)?
+                .contains(where: { $0.id == slot.id }) == true
+    }
+    @State private var selected = ""
+    @State private var color: Color = .white
+    @State private var confirmScan = false
+    @State private var confirmLoad = false
+    @State private var confirmUnload = false
+
+    private var filamentActions: [PrinterFilamentAction] { connection.filamentActions(for: slot) }
+    private var loadActions: [PrinterFilamentAction] { filamentActions.filter { $0 != .unload } }
+    @Environment(\.dismiss) private var dismiss
+
+    private var profiles: [AMSFilamentProfile] {
+        let known = AMSFilamentProfile.presets
+        guard let id = slot.profileID, !id.isEmpty, !known.contains(where: { $0.id == id }),
+              let low = slot.low, let high = slot.high, (130...300).contains(low), (low...300).contains(high)
+        else { return known }
+        let name = [slot.brand, slot.name].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+        return [AMSFilamentProfile(id: id, name: name.isEmpty ? slot.material : name,
+                                   type: slot.material, low: low, high: high)] + known
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 12) {
+                    Button {
+                        confirmLoad = true
+                    } label: {
+                        Label(L("Laden"), systemImage: "arrow.down.to.line")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .disabled(loadActions.isEmpty)
+                    Button {
+                        confirmUnload = true
+                    } label: {
+                        Label(L("Ontladen"), systemImage: "arrow.up.to.line")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .disabled(!filamentActions.contains(.unload))
+                }
+                .printLANGlassControls()
+                if connection.filamentMessageSlot == slot.id, let message = connection.filamentMessage {
+                    Text(message).font(.footnote).foregroundStyle(.secondary)
+                    if let rejection = connection.filamentRejection {
+                        PrinterReplyDetails(rejection: rejection)
+                    }
+                }
+            } footer: {
+                if slot.isExternal {
+                    Text(L("Volg voor een externe spoel de aanwijzingen op de printer om filament in te voeren of te verwijderen."))
+                }
+            }
+            Section(L("Spoel")) {
+                Picker(L("Merk en materiaal"), selection: $selected) {
+                    Text(L("Kies filament")).tag("")
+                    ForEach(profiles) { profile in Text(profile.name).tag(profile.id) }
+                }
+                ColorPicker(L("Kleur"), selection: $color, supportsOpacity: false)
+                Button(L("Bewaar filament"), systemImage: "checkmark") {
+                    guard let profile = profiles.first(where: { $0.id == selected }) else { return }
+                    guard let hex = color.filamentHex else { return }
+                    connection.setFilament(slot, profile: profile, color: hex)
+                    dismiss()
+                }
+                .disabled(selected.isEmpty || color.filamentHex == nil)
+            }
+            .disabled(!canEdit)
+            if !slot.isExternal {
+                Section {
+                    Button(L("Lees RFID opnieuw"), systemImage: "wave.3.right") { confirmScan = true }
+                }
+                .disabled(!canEdit)
+            }
+            if !canEdit {
+                Text(L("Spoelinstellingen zijn beschikbaar zodra de printer gereed is."))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle(slot.label)
+        .onAppear {
+            selected = profiles.first { $0.id == slot.profileID }?.id ?? ""
+            color = slot.color.flatMap(Color.init(filamentHex:)) ?? .white
+        }
+        .confirmationDialog(L("Laden?"), isPresented: $confirmLoad, titleVisibility: .visible) {
+            ForEach(loadActions, id: \.self) { action in
+                Button(action.title) { connection.changeFilament(slot, action: action) }
+            }
+        } message: {
+            Text(slot.label)
+        }
+        .confirmationDialog(L("Ontladen?"), isPresented: $confirmUnload, titleVisibility: .visible) {
+            Button(L("Ontladen")) { connection.changeFilament(slot, action: .unload) }
+                .disabled(!filamentActions.contains(.unload))
+        } message: {
+            Text(slot.label)
+        }
+        .confirmationDialog(L("Spoel opnieuw scannen?"), isPresented: $confirmScan, titleVisibility: .visible) {
+            Button(L("Scan spoel")) { connection.scanRFID(slot) }
+        }
+    }
+}
+
+private struct AMSClimateReadings: View {
+    let unit: PrinterAMSReport.Unit
+    var stacked = false
+
+    var body: some View {
+        let temperature = unit.measuredTemperature.map {
+            "\($0.formatted(.number.precision(.fractionLength(0)))) °C"
+        } ?? "—"
+        let humidity = unit.relativeHumidity.map { "\($0)%" } ??
+            unit.humidityLevel.map { "\($0)/5" } ?? "—"
+
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+            : AnyLayout(HStackLayout(spacing: 8))
+        layout {
+            Label(temperature, systemImage: "thermometer")
+                .accessibilityLabel(L("Temperatuur") + " " + temperature)
+            Label(humidity, systemImage: "humidity")
+                .accessibilityLabel(L("Luchtvochtigheid") + " " + humidity)
+            if unit.dryingInProgress {
+                Image(systemName: "fan")
+                    .accessibilityLabel(L("Drogen actief"))
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .lineLimit(1)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct AMSDryerEditor: View {
+    @ObservedObject var connection: PrinterConnection
+    let unit: Int
+    @State private var material = ""
+    @State private var temperature: Int?
+    @State private var hours = 2
+    @State private var rotate = true
+    @State private var confirmStart = false
+
+    private var materials: [String] {
+        Array(Set((connection.status?.amsSlots ?? []).filter { $0.unit == unit }.map(\.material))).sorted()
+    }
+
+    private var dryer: PrinterAMSReport.Unit? {
+        connection.status?.amsUnits.first { $0.unitID == unit && $0.canDry }
+    }
+
+    private var suggestedTemperature: Int? {
+        guard let dryer else { return nil }
+        return AMSDryingPreset.temperature(for: material, dryer: dryer)
+    }
+
+    private var temperatureLimit: Int {
+        dryer.map { AMSDryingPreset.temperatureLimit(for: $0, materials: materials) } ?? 65
+    }
+
+    private func changeTemperature(_ difference: Int) {
+        temperature = max(35, min(temperatureLimit, (temperature ?? 40) + difference))
+    }
+
+    private var startRestriction: String? {
+        if dryer == nil { return L("De printer meldt geen ondersteunde AMS-droger.") }
+        if dryer?.dryingInProgress == true { return L("De AMS is bezig met drogen of afkoelen.") }
+        if connection.status?.isReadyForNewJob != true {
+            return L("Madake Slicer kan drogen starten wanneer de printer gereed is.")
+        }
+        if materials.isEmpty { return L("De AMS heeft nog geen materiaal gemeld. Controleer het filamentprofiel of lees de spoel opnieuw.") }
+        if !materials.contains(material) { return L("Kies een materiaal om te drogen.") }
+        if temperature.map({ !(35...temperatureLimit).contains($0) }) ?? true {
+            return L("Stel de droogtemperatuur in.")
+        }
+        return nil
+    }
+
+    var body: some View {
+        Form {
+            if let dryer {
+                Section {
+                    AMSClimateReadings(unit: dryer)
+                }
+            }
+            if let remaining = dryer?.dry_time?.value, (0...10_000).contains(remaining), remaining > 0 {
+                LabeledContent(L("Resterende droogtijd"), value: "\(Int(remaining)) min")
+            }
+            Section {
+                Picker(L("Materiaal"), selection: $material) {
+                    Text(L("Kies filament")).tag("")
+                    ForEach(materials, id: \.self) { Text($0).tag($0) }
+                }
+                Stepper(L("Temperatuur") + " " + (temperature.map { "\($0) °C" } ?? "—"),
+                        onIncrement: { changeTemperature(5) }, onDecrement: { changeTemperature(-5) })
+                    .disabled(material.isEmpty)
+                Stepper(L("Duur in uren") + " \(hours)", value: $hours, in: 1...12)
+                Toggle(L("Spoelen draaien"), isOn: $rotate)
+                Button(L("Start drogen"), systemImage: "humidity") { confirmStart = true }
+                    .disabled(startRestriction != nil)
+                if dryer != nil {
+                    Button(L("Stop drogen"), role: .destructive) {
+                        connection.setDrying(unit: unit, material: "", temperature: 0,
+                                             hours: hours, rotate: rotate, enabled: false)
+                    }
+                }
+            } footer: {
+                if let startRestriction { Text(startRestriction) }
+                if let suggestedTemperature, suggestedTemperature > temperatureLimit {
+                    Text(L("Een andere spoel in deze AMS heeft een lagere droogtemperatuur."))
+                }
+            }
+            if let message = connection.message {
+                Section { Text(message).foregroundStyle(.secondary) }
+            }
+        }
+        .navigationTitle(L("Filament drogen"))
+        .onChange(of: materials, initial: true) { _, available in
+            if !available.contains(material) { material = available.count == 1 ? available[0] : "" }
+        }
+        .onChange(of: material, initial: true) { _, _ in
+            temperature = suggestedTemperature.map { min($0, temperatureLimit) }
+        }
+        .onChange(of: temperatureLimit) { _, limit in
+            if let current = temperature, current > limit { temperature = limit }
+        }
+        .confirmationDialog(L("Filament drogen starten?"), isPresented: $confirmStart, titleVisibility: .visible) {
+            Button(L("Start drogen")) {
+                guard startRestriction == nil, let temperature else { return }
+                connection.setDrying(unit: unit, material: material, temperature: temperature,
+                                     hours: hours, rotate: rotate, enabled: true)
+            }
+        }
+    }
+}
+
+
+struct AMSAssignmentPicker: View {
+    static let externalSpool = -2
+    let index: Int
+    let material: String
+    let slots: [PrinterAMSSlot]
+    @Binding var assignments: [Int: Int]
+    var allowsExternal = false
+    var onExternal: (() -> Void)? = nil
+    @State private var choosing = false
+
+    private var matching: [PrinterAMSSlot] {
+        slots.filter { $0.material.caseInsensitiveCompare(material) == .orderedSame }
+    }
+
+    private var title: String {
+        String(format: L("Filament %@ %@"), String(index + 1), material)
+    }
+
+    var body: some View {
+        Button {
+            choosing = true
+        } label: {
+            LabeledContent(title) {
+                HStack(spacing: 8) {
+                    if assignments[index] == Self.externalSpool, allowsExternal {
+                        Text(L("Externe spoel"))
+                    } else if let slot = matching.first(where: { $0.id == assignments[index] }) {
+                        AMSSpoolLabel(slot: slot, compact: true)
+                    } else {
+                        Text(assignments[index] == nil ? L("Kies spoel") : L("Spoel niet beschikbaar"))
+                    }
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sheet(isPresented: $choosing) {
+            NavigationStack {
+                List {
+                    if allowsExternal {
+                        choice(Self.externalSpool) {
+                            Label(L("Externe spoel"), systemImage: "circle.dotted")
+                        }
+                    }
+                    ForEach(matching) { slot in
+                        choice(slot.id) { AMSSpoolLabel(slot: slot) }
+                    }
+                    if matching.isEmpty {
+                        Text(L("Geen AMS-slot met dit materiaal."))
+                            .foregroundStyle(.secondary)
+                    }
+                    if assignments[index] != nil {
+                        Button(L("Wis spoelkeuze")) { select(nil) }
+                    }
+                }
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(L("Sluiten")) { choosing = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
+    }
+
+    private func choice<Content: View>(_ id: Int, @ViewBuilder label: () -> Content) -> some View {
+        Button { select(id) } label: {
+            HStack {
+                label()
+                Spacer()
+                if id == assignments[index] {
+                    Image(systemName: "checkmark").foregroundStyle(.tint)
+                }
+            }
+            .frame(minHeight: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(id == assignments[index] ? .isSelected : [])
+    }
+
+    private func select(_ id: Int?) {
+        choosing = false
+        if id == Self.externalSpool, let onExternal {
+            onExternal()
+        } else {
+            assignments[index] = id
+        }
+    }
+}
+
+private struct AMSSpoolLabel: View {
+    let slot: PrinterAMSSlot
+    var compact = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(slot.color.flatMap(Color.init(filamentHex:)) ?? Color.secondary.opacity(0.25))
+                .overlay { Circle().strokeBorder(.primary.opacity(0.25)) }
+                .frame(width: compact ? 12 : 22, height: compact ? 12 : 22)
+                .accessibilityHidden(true)
+            Text(compact ? slot.material + " · " + slot.shortLocation : slot.label)
+                .lineLimit(1)
+        }
+        .accessibilityLabel(Text(slot.label))
+    }
+}
+
+private extension Color {
+    init?(filamentHex: String) {
+        let rgb = filamentHex.prefix(6)
+        guard rgb.count == 6, let value = UInt32(rgb, radix: 16) else { return nil }
+        self.init(red: Double((value >> 16) & 255) / 255,
+                  green: Double((value >> 8) & 255) / 255,
+                  blue: Double(value & 255) / 255)
+    }
+
+    var filamentHex: String? {
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        guard UIColor(self).getRed(&red, green: &green, blue: &blue, alpha: nil) else { return nil }
+        return [red, green, blue].map { String(format: "%02X", Int((min(1, max(0, $0)) * 255).rounded())) }
+            .joined()
+    }
+}
+
+
+private struct SkipPlateMap: View {
+    @Environment(\.printLANAccent) private var accent
+    let plate: PrinterJob.ActivePlate
+    let selected: Set<Int>
+    let available: Set<Int>
+    let toggle: (Int) -> Void
+    @State private var showsNames = false
+    @State private var zoom: CGFloat = 1
+    @State private var pan: CGSize = .zero
+    @GestureState private var pinch: MagnifyGesture.Value?
+    @GestureState private var drag: CGSize = .zero
+    @State private var maskImage: CGImage?
+    @State private var nearbyParts: Set<Int> = []
+    @State private var choosingNearbyPart = false
+
+    private struct MaskRenderKey: Hashable {
+        let mask: UUID
+        let selected: Set<Int>
+        let available: Set<Int>
+        let accent: PrintLANAccent
+    }
+
+    var body: some View {
+        if let mask = plate.mask {
+            VStack(alignment: .leading, spacing: 6) {
+                zoomControls
+                GeometryReader { proxy in
+                    let size = proxy.size
+                    let focal = pinch?.startAnchor ?? .center
+                    let scale = boundedZoom(zoom * (pinch?.magnification ?? 1))
+                    let proposed = zoomedPan(scale, around: focal, in: size)
+                    let offset = boundedPan(CGSize(width: proposed.width + drag.width,
+                                                   height: proposed.height + drag.height), scale: scale, in: size)
+
+                    ZStack {
+                        plateBackground
+                            .overlay {
+                                if let maskImage {
+                                    Image(decorative: maskImage, scale: 1)
+                                        .resizable()
+                                        .interpolation(.none)
+                                }
+                            }
+                            .frame(width: size.width, height: size.height)
+                            .scaleEffect(scale)
+                            .offset(offset)
+                        if showsNames {
+                            let anchors = visibleAnchors(mask.anchors, scale: scale, offset: offset, size: size)
+                            labels(placeLabels(anchors, in: size))
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                    .contentShape(Rectangle())
+                    .gesture(SpatialTapGesture().onEnded { tap in
+                        let position = CGPoint(x: (tap.location.x - size.width / 2 - offset.width) / scale + size.width / 2,
+                                               y: (tap.location.y - size.height / 2 - offset.height) / scale + size.height / 2)
+                        let matches = mask.objects(near: position, in: size, radius: 16 / scale, available: available)
+                        if let id = matches.first, matches.count == 1 {
+                            toggle(id)
+                        } else if matches.count > 1 {
+                            nearbyParts = matches
+                            choosingNearbyPart = true
+                        }
+                    })
+                    .simultaneousGesture(
+                        MagnifyGesture()
+                            .updating($pinch) { value, state, _ in state = value }
+                            .onEnded { value in
+                                let newZoom = boundedZoom(zoom * value.magnification)
+                                pan = zoomedPan(newZoom, around: value.startAnchor, in: size)
+                                zoom = newZoom
+                            }
+                    )
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 12)
+                            .updating($drag) { value, state, _ in
+                                if zoom > 1 { state = value.translation }
+                            }
+                            .onEnded { value in
+                                guard zoom > 1 else { return }
+                                pan = boundedPan(CGSize(width: pan.width + value.translation.width,
+                                                        height: pan.height + value.translation.height),
+                                                 scale: zoom, in: size)
+                            },
+                        including: zoom > 1 ? .all : .none
+                    )
+                    .accessibilityHidden(true)
+                }
+                .aspectRatio(CGFloat(mask.width) / CGFloat(mask.height), contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                Text(L("Tik op een onderdeel. Knijp om te zoomen."))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .confirmationDialog(L("Welk onderdeel bedoel je?"), isPresented: $choosingNearbyPart,
+                                titleVisibility: .visible) {
+                ForEach(plate.parts.filter { nearbyParts.contains($0.id) && available.contains($0.id) }) { part in
+                    Button(part.displayName) { toggle(part.id) }
+                }
+            }
+            .task(id: MaskRenderKey(mask: mask.id, selected: selected, available: available, accent: accent)) {
+                let rgb = accent.rgb
+                let selected = selected
+                let available = available
+                let image = await Task.detached(priority: .userInitiated) {
+                    mask.image(selected: selected, available: available, highlight: rgb)
+                }.value
+                if !Task.isCancelled { maskImage = image }
+            }
+        } else if let image = preview {
+            Image(decorative: image, scale: 1)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: .infinity)
+                .background { plateBackground.clipShape(RoundedRectangle(cornerRadius: 12)) }
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var zoomControls: some View {
+        HStack(spacing: 4) {
+            Button(showsNames ? L("Verberg namen") : L("Toon namen"), systemImage: "tag") {
+                showsNames.toggle()
+            }
+            .font(.caption.weight(.medium))
+            .buttonStyle(.bordered)
+            Spacer()
+            Button(L("Uitzoomen"), systemImage: "minus.magnifyingglass") { stepZoom(by: 0.75) }
+                .disabled(zoom == 1)
+                .labelStyle(.iconOnly)
+                .frame(minWidth: 42, minHeight: 44)
+            Button {
+                zoom = 1
+                pan = .zero
+            } label: {
+                Text("\(Int((zoom * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .frame(minWidth: 42, minHeight: 44)
+            }
+            .accessibilityLabel(L("Zoom herstellen"))
+            .accessibilityValue("\(Int((zoom * 100).rounded()))%")
+            .disabled(zoom == 1)
+            Button(L("Inzoomen"), systemImage: "plus.magnifyingglass") { stepZoom(by: 1.35) }
+                .disabled(zoom >= 4)
+                .labelStyle(.iconOnly)
+                .frame(minWidth: 42, minHeight: 44)
+        }
+        .buttonStyle(.borderless)
+    }
+
+    private func stepZoom(by factor: CGFloat) {
+        let newZoom = boundedZoom(zoom * factor)
+        let ratio = newZoom / zoom
+        pan = newZoom == 1 ? .zero : CGSize(width: pan.width * ratio, height: pan.height * ratio)
+        zoom = newZoom
+    }
+
+    private func boundedZoom(_ value: CGFloat) -> CGFloat { min(4, max(1, value)) }
+
+    private func boundedPan(_ value: CGSize, scale: CGFloat, in size: CGSize) -> CGSize {
+        let x = size.width * (scale - 1) / 2
+        let y = size.height * (scale - 1) / 2
+        return CGSize(width: min(x, max(-x, value.width)), height: min(y, max(-y, value.height)))
+    }
+
+    private func zoomedPan(_ scale: CGFloat, around anchor: UnitPoint, in size: CGSize) -> CGSize {
+        let ratio = scale / zoom
+        let x = size.width * (anchor.x - 0.5)
+        let y = size.height * (anchor.y - 0.5)
+        return boundedPan(CGSize(width: x + (pan.width - x) * ratio, height: y + (pan.height - y) * ratio),
+                          scale: scale, in: size)
+    }
+
+    private func visibleAnchors(_ anchors: [Int: CGPoint], scale: CGFloat, offset: CGSize, size: CGSize) -> [Int: CGPoint] {
+        var visible: [Int: CGPoint] = [:]
+        for (id, point) in anchors where available.contains(id) {
+            let x = (point.x - 0.5) * scale + 0.5 + offset.width / size.width
+            let y = (point.y - 0.5) * scale + 0.5 + offset.height / size.height
+            if (0...1).contains(x), (0...1).contains(y) {
+                visible[id] = CGPoint(x: x, y: y)
+            }
+        }
+        return visible
+    }
+
+    private func labels(_ labels: [PlateLabel]) -> some View {
+        ZStack {
+            Canvas { context, _ in
+                var lines = Path()
+                for label in labels where !label.frame.contains(label.anchor) {
+                    lines.move(to: label.anchor)
+                    lines.addLine(to: CGPoint(x: label.frame.midX, y: label.frame.midY))
+                }
+                context.stroke(lines, with: .color(.white.opacity(0.55)), lineWidth: 0.75)
+            }
+            ForEach(labels, id: \.part.id) { label in
+                Text(label.title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.75)
+                    .padding(.horizontal, 4)
+                    .frame(width: label.frame.width, height: label.frame.height)
+                    .foregroundStyle(selected.contains(label.part.id) ? PrintLANTheme.actionText : .white)
+                    .background(selected.contains(label.part.id) ? accent.fill.opacity(0.76) : .black.opacity(0.50),
+                                in: RoundedRectangle(cornerRadius: 5))
+                    .position(x: label.frame.midX, y: label.frame.midY)
+            }
+        }
+    }
+
+    private struct PlateLabel {
+        let part: PrinterJob.Part
+        let title: String
+        let anchor: CGPoint
+        let frame: CGRect
+    }
+
+    private func placeLabels(_ anchors: [Int: CGPoint], in size: CGSize) -> [PlateLabel] {
+        let inset: CGFloat = 4
+        guard size.width > 24, size.height > 32 else { return [] }
+        let maxWidth = min(116, size.width * 0.34)
+        let font = UIFont.systemFont(ofSize: 11, weight: .semibold)
+        var labels: [PlateLabel] = []
+        for part in plate.parts {
+            guard let position = anchors[part.id] else { continue }
+            let title = part.displayName
+            let measured = (title as NSString).size(withAttributes: [.font: font]).width + 9
+            let width = min(maxWidth, max(28, ceil(measured)))
+            let height: CGFloat = measured > maxWidth ? 31 : 21
+            let anchor = CGPoint(x: position.x * size.width, y: position.y * size.height)
+            func frame(at point: CGPoint) -> CGRect {
+                CGRect(x: min(size.width - width - inset, max(inset, point.x - width / 2)),
+                       y: min(size.height - height - inset, max(inset, point.y - height / 2)),
+                       width: width, height: height)
+            }
+            var candidates = [frame(at: anchor)]
+            for ring in 1...8 {
+                let radius = CGFloat(ring) * 18
+                for direction in 0..<12 {
+                    let angle = Double(direction) * .pi / 6
+                    candidates.append(frame(at: CGPoint(x: anchor.x + CGFloat(cos(angle)) * radius,
+                                                        y: anchor.y + CGFloat(sin(angle)) * radius)))
+                }
+            }
+            let chosen = candidates.first { candidate in
+                !labels.contains { $0.frame.insetBy(dx: -3, dy: -3).intersects(candidate) }
+            } ?? candidates[0]
+            labels.append(PlateLabel(part: part, title: title, anchor: anchor, frame: chosen))
+        }
+        return labels
+    }
+
+    private var plateBackground: some View {
+        Canvas { context, size in
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(white: 0.145)))
+            var grid = Path()
+            for index in 1..<12 {
+                let x = size.width * CGFloat(index) / 12
+                let y = size.height * CGFloat(index) / 12
+                grid.move(to: CGPoint(x: x, y: 0))
+                grid.addLine(to: CGPoint(x: x, y: size.height))
+                grid.move(to: CGPoint(x: 0, y: y))
+                grid.addLine(to: CGPoint(x: size.width, y: y))
+            }
+            context.stroke(grid, with: .color(.white.opacity(0.10)), lineWidth: 0.5)
+        }
+    }
+
+    private var preview: CGImage? {
+        guard let png = plate.preview, let source = CGImageSourceCreateWithData(png as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 720
+        ] as CFDictionary)
+    }
+}

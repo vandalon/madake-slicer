@@ -1,0 +1,163 @@
+--- a/deps/CMakeLists.txt
++++ b/deps/CMakeLists.txt
+@@ -436,7 +436,7 @@
+ # a grep across the repo shows it is used for other things
+ # TODO: update openssl and everything that uses <openssl/md5.h>
+ set(OPENSSL_PKG "")
+-if(NOT OPENSSL_FOUND)
++if(NOT OPENSSL_FOUND AND NOT DEPS_IOS)
+     include(OpenSSL/OpenSSL.cmake)
+     set(OPENSSL_PKG dep_OpenSSL)
+ endif()
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -833,7 +833,9 @@
+ # The Intel TBB library will use the std::exception_ptr feature of C++11.
+ # add_definitions(-DTBB_USE_CAPTURED_EXCEPTION=0)
+ 
+-find_package(OpenSSL REQUIRED)
++if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
++    find_package(OpenSSL REQUIRED)
++endif()
+ find_package(Freetype REQUIRED)
+ find_package(ZLIB REQUIRED)
+ 
+--- a/src/libslic3r/CMakeLists.txt
++++ b/src/libslic3r/CMakeLists.txt
+@@ -781,8 +781,11 @@
+         TBB::tbb
+         TBB::tbbmalloc
+         ZLIB::ZLIB
+-        OpenSSL::Crypto
+     )
++
++if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
++    target_link_libraries(libslic3r PRIVATE OpenSSL::Crypto)
++endif()
+ 
+ if(NOT WIN32)
+     # OCCT's static targets name FreeType as a bare "freetype", which the macOS linker cannot
+--- a/scripts/build_ios_core.sh
++++ b/scripts/build_ios_core.sh
+@@ -224,7 +224,7 @@
+     # reentrant static variant, but libslic3r only reaches for the reentrant
+     # one through libqhullcpp. Skip the duplicates so libtool -static does not
+     # collide on the merge.
+-    local -a skip=( libturbojpeg.a libqhullstatic.a )
++    local -a skip=( libturbojpeg.a libqhullstatic.a libcrypto.a libssl.a )
+ 
+     # libqhullstatic_r.a and libqhullcpp.a both ship a default qh_fprintf
+     # symbol (as a user-overridable stub); the C++ wrapper's copy is the one
+--- a/src/libslic3r/Utils.hpp
++++ b/src/libslic3r/Utils.hpp
+@@ -33,7 +33,6 @@
+ #include <boost/date_time.hpp>
+ #include "boost/date_time/posix_time/ptime.hpp"
+ 
+-#include <openssl/md5.h>
+ #include <vector>
+ 
+ #include "libslic3r.h"
+--- a/src/libslic3r/utils.cpp
++++ b/src/libslic3r/utils.cpp
+@@ -36,7 +36,7 @@
+ #include <cstdarg>
+ #include <iostream>
+ #include <map>
+-#include <openssl/md5.h>
++#include "ChecksumMD5.hpp"
+ #include <set>
+ #include <stdio.h>
+ #include <filesystem>
+@@ -1908,8 +1908,8 @@
+ bool bbl_calc_md5(std::string &filename, std::string &md5_out)
+ {
+     unsigned char digest[16];
+-    MD5_CTX       ctx;
+-    MD5_Init(&ctx);
++    ChecksumMD5::Context       ctx;
++    ChecksumMD5::init(&ctx);
+     boost::nowide::ifstream ifs(filename, std::ios::binary);
+     std::string                 buf(64 * 1024, 0);
+     const std::size_t &         size      = boost::filesystem::file_size(filename);
+@@ -1917,9 +1917,9 @@
+     while (ifs) {
+         ifs.read(buf.data(), buf.size());
+         int read_bytes = ifs.gcount();
+-        MD5_Update(&ctx, (unsigned char *) buf.data(), read_bytes);
+-    }
+-    MD5_Final(digest, &ctx);
++        ChecksumMD5::update(&ctx, (unsigned char *) buf.data(), read_bytes);
++    }
++    ChecksumMD5::finish(digest, &ctx);
+     char md5_str[33];
+     for (int j = 0; j < 16; j++) { sprintf(&md5_str[j * 2], "%02X", (unsigned int) digest[j]); }
+     md5_out = std::string(md5_str);
+--- a/src/libslic3r/Format/bbs_3mf.cpp
++++ b/src/libslic3r/Format/bbs_3mf.cpp
+@@ -92,7 +92,7 @@
+ #include <boost/property_tree/ptree.hpp>
+ #include <boost/property_tree/xml_parser.hpp>
+ #include <boost/foreach.hpp>
+-#include <openssl/md5.h>
++#include "libslic3r/ChecksumMD5.hpp"
+ #include <string>
+ #include <vector>
+ #include <utility>
+@@ -6783,8 +6783,8 @@
+                 PlateData *plate_data = plate_data_list[i];
+                 if (!plate_data->gcode_file.empty() && plate_data->is_sliced_valid && boost::filesystem::exists(plate_data->gcode_file)) {
+                     unsigned char digest[16];
+-                    MD5_CTX       ctx;
+-                    MD5_Init(&ctx);
++                    ChecksumMD5::Context       ctx;
++                    ChecksumMD5::init(&ctx);
+                     auto                        src_gcode_file = plate_data->gcode_file;
+                     boost::filesystem::ifstream ifs(src_gcode_file, std::ios::binary);
+                     std::string                 buf(64 * 1024, 0);
+@@ -6793,9 +6793,9 @@
+                     while (ifs) {
+                         ifs.read(buf.data(), buf.size());
+                         int read_bytes = ifs.gcount();
+-                        MD5_Update(&ctx, (unsigned char *) buf.data(), read_bytes);
++                        ChecksumMD5::update(&ctx, (unsigned char *) buf.data(), read_bytes);
+                     }
+-                    MD5_Final(digest, &ctx);
++                    ChecksumMD5::finish(digest, &ctx);
+                     char md5_str[33];
+                     for (int j = 0; j < 16; j++) { sprintf(&md5_str[j * 2], "%02X", (unsigned int) digest[j]); }
+                     plate_data->gcode_file_md5 = std::string(md5_str);
+--- /dev/null
++++ b/src/libslic3r/ChecksumMD5.hpp
+@@ -0,0 +1,31 @@
++#pragma once
++
++#include <cstddef>
++
++#if defined(__APPLE__)
++#include <TargetConditionals.h>
++#endif
++
++#if defined(__APPLE__) && TARGET_OS_IOS
++#include <CommonCrypto/CommonDigest.h>
++#else
++#include <openssl/md5.h>
++#endif
++
++// The Bambu 3MF format uses MD5 to check the contents of a G-code file.
++namespace Slic3r::ChecksumMD5 {
++#if defined(__APPLE__) && TARGET_OS_IOS
++using Context = CC_MD5_CTX;
++inline void init(Context *context) { CC_MD5_Init(context); }
++inline void update(Context *context, const void *bytes, std::size_t count)
++{
++    CC_MD5_Update(context, bytes, static_cast<CC_LONG>(count));
++}
++inline void finish(unsigned char *digest, Context *context) { CC_MD5_Final(digest, context); }
++#else
++using Context = MD5_CTX;
++inline void init(Context *context) { MD5_Init(context); }
++inline void update(Context *context, const void *bytes, std::size_t count) { MD5_Update(context, bytes, count); }
++inline void finish(unsigned char *digest, Context *context) { MD5_Final(digest, context); }
++#endif
++}

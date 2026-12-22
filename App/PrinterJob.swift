@@ -1,0 +1,322 @@
+import CoreGraphics
+import CryptoKit
+import ImageIO
+import Foundation
+import ZIPFoundation
+
+struct PrinterJob: Identifiable {
+    struct Part: Identifiable, Decodable {
+        let id: Int
+        let name: String?
+
+        var displayName: String {
+            name.flatMap { $0.isEmpty ? nil : $0 } ?? (L("Onderdeel") + " " + String(id))
+        }
+    }
+
+    private struct PlateParts: Decodable {
+        let bbox_objects: [Part]
+    }
+
+    struct ActivePlate: Sendable {
+        let parts: [Part]
+        let mask: PlateMask?
+        let preview: Data?
+    }
+
+    struct PlateMask: Sendable {
+        let id = UUID()
+        let width: Int
+        let height: Int
+        let objectIDs: [UInt32]
+        let anchors: [Int: CGPoint]
+
+        init?(png: Data, ids: Set<Int>) {
+            guard !ids.isEmpty, let source = CGImageSourceCreateWithData(png as CFData, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = properties[kCGImagePropertyPixelWidth] as? Int,
+                  let height = properties[kCGImagePropertyPixelHeight] as? Int,
+                  (1...1024).contains(width), (1...1024).contains(height),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+
+            var bytes = [UInt8](repeating: 0, count: width * height * 4)
+            let drawn = bytes.withUnsafeMutableBytes { storage -> Bool in
+                let colorSpace = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB()
+                guard let context = CGContext(data: storage.baseAddress, width: width, height: height,
+                                              bitsPerComponent: 8, bytesPerRow: width * 4, space: colorSpace,
+                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue |
+                                                CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+                context.interpolationQuality = .none
+                context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+                return true
+            }
+            guard drawn else { return nil }
+            let valid = Set(ids.map(UInt32.init))
+            var pixels = [UInt32](repeating: 0, count: width * height)
+            for index in pixels.indices {
+                let rgb = index * 4
+                // The Bambu pick image stores the object ID in RGB, low byte first.
+                let id = UInt32(bytes[rgb]) | UInt32(bytes[rgb + 1]) << 8 | UInt32(bytes[rgb + 2]) << 16
+                if valid.contains(id) { pixels[index] = id }
+            }
+            let anchors = Self.labelAnchors(for: pixels, width: width, height: height)
+            guard !anchors.isEmpty else { return nil }
+            self.width = width
+            self.height = height
+            self.objectIDs = pixels
+            self.anchors = anchors
+        }
+
+        private static func labelAnchors(for pixels: [UInt32], width: Int, height: Int) -> [Int: CGPoint] {
+            var bounds: [UInt32: CGRect] = [:]
+            for (index, id) in pixels.enumerated() where id != 0 {
+                let pixel = CGRect(x: index % width, y: index / width, width: 1, height: 1)
+                bounds[id] = bounds[id]?.union(pixel) ?? pixel
+            }
+            var nearest: [Int: (point: CGPoint, distance: CGFloat)] = [:]
+            for (index, id) in pixels.enumerated() where id != 0 {
+                guard let bounds = bounds[id] else { continue }
+                let point = CGPoint(x: CGFloat(index % width) + 0.5, y: CGFloat(index / width) + 0.5)
+                let dx = point.x - bounds.midX
+                let dy = point.y - bounds.midY
+                let distance = dx * dx + dy * dy
+                if distance < (nearest[Int(id)]?.distance ?? .infinity) {
+                    nearest[Int(id)] = (point, distance)
+                }
+            }
+            return nearest.mapValues {
+                CGPoint(x: $0.point.x / CGFloat(width), y: $0.point.y / CGFloat(height))
+            }
+        }
+
+        func objects(near point: CGPoint, in size: CGSize, radius: CGFloat, available: Set<Int>) -> Set<Int> {
+            guard size.width > 0, size.height > 0,
+                  (0..<size.width).contains(point.x), (0..<size.height).contains(point.y) else { return [] }
+
+            let pixelWidth = size.width / CGFloat(width)
+            let pixelHeight = size.height / CGFloat(height)
+            let column = min(width - 1, Int(point.x / pixelWidth))
+            let row = min(height - 1, Int(point.y / pixelHeight))
+            let directHit = Int(objectIDs[row * width + column])
+            if directHit != 0 { return available.contains(directHit) ? [directHit] : [] }
+
+            let columns = max(0, Int((point.x - radius) / pixelWidth))...min(width - 1, Int((point.x + radius) / pixelWidth))
+            let rows = max(0, Int((point.y - radius) / pixelHeight))...min(height - 1, Int((point.y + radius) / pixelHeight))
+            var matches = Set<Int>()
+            for y in rows {
+                for x in columns {
+                    let id = Int(objectIDs[y * width + x])
+                    guard available.contains(id) else { continue }
+                    let dx = (CGFloat(x) + 0.5) * pixelWidth - point.x
+                    let dy = (CGFloat(y) + 0.5) * pixelHeight - point.y
+                    if dx * dx + dy * dy <= radius * radius { matches.insert(id) }
+                }
+            }
+            return matches
+        }
+
+        func image(selected: Set<Int>, available: Set<Int>,
+                   highlight: (red: UInt8, green: UInt8, blue: UInt8)) -> CGImage? {
+            let active = Set(available.map(UInt32.init))
+            let highlighted = Set(selected.map(UInt32.init))
+            var pixels = Data(count: width * height * 4)
+            pixels.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+                for index in objectIDs.indices {
+                    let id = objectIDs[index]
+                    guard id != 0 else { continue }
+                    let pixel = index * 4
+                    if highlighted.contains(id) {
+                        bytes[pixel] = highlight.red
+                        bytes[pixel + 1] = highlight.green
+                        bytes[pixel + 2] = highlight.blue
+                    } else if active.contains(id) {
+                        bytes[pixel] = 194
+                        bytes[pixel + 1] = 194
+                        bytes[pixel + 2] = 194
+                    } else {
+                        bytes[pixel] = 107
+                        bytes[pixel + 1] = 116
+                        bytes[pixel + 2] = 123
+                    }
+                    bytes[pixel + 3] = 255
+                }
+            }
+            guard let provider = CGDataProvider(data: pixels as CFData) else { return nil }
+            return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                           bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                           bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue |
+                                                    CGBitmapInfo.byteOrder32Big.rawValue),
+                           provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        }
+    }
+
+    let activePlate: ActivePlate
+    var parts: [Part] { activePlate.parts }
+    let id = UUID()
+    let file: URL
+    let name: String
+    let model: String
+    let platePath: String
+    let checksum: String
+    let nozzleProfile: String?
+    let filamentUsage: [Double]
+    let filamentTypes: [String]
+    var usedFilaments: [Int] { filamentUsage.indices.filter { filamentUsage[$0] > 0 } }
+    var canStartWithoutAMS: Bool { usedFilaments == [0] }
+
+    init(file: URL, name: String) throws {
+        let archive = try Archive(url: file, accessMode: .read)
+        guard let settings = archive["Metadata/project_settings.config"],
+              (1...4_194_304).contains(settings.uncompressedSize) else {
+            throw JobError.missingProfile
+        }
+
+        var json = Data()
+        _ = try archive.extract(settings) { json.append($0) }
+        let profile = try JSONDecoder().decode(Profile.self, from: json)
+        guard let model = profile.printer_model, model.hasPrefix("Bambu Lab ") else {
+            throw JobError.missingProfile
+        }
+
+        let plates = archive.filter {
+            $0.type == .file && $0.uncompressedSize > 0 &&
+                $0.path.range(of: #"^Metadata/plate_[1-9][0-9]*\.gcode$"#, options: .regularExpression) != nil
+        }
+        guard plates.count == 1, let plate = plates.first else {
+            throw JobError.singlePlateRequired
+        }
+
+        activePlate = Self.readPlate(archive: archive, platePath: plate.path)
+
+        var hash = Insecure.MD5()
+        var tail = Data()
+        _ = try archive.extract(plate) { chunk in
+            hash.update(data: chunk)
+            tail.append(chunk)
+            if tail.count > 16_384 { tail.removeFirst(tail.count - 16_384) }
+        }
+
+        let usage = String(decoding: tail, as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .first { $0.hasPrefix("; filament used [g] = ") }
+        let values = usage?.dropFirst("; filament used [g] = ".count)
+            .split(separator: ",", omittingEmptySubsequences: false) ?? []
+        let quantities = values.compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+
+        self.file = file
+        self.name = name
+        self.model = model
+        self.nozzleProfile = profile.printer_settings_id
+        self.platePath = plate.path
+        self.checksum = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        self.filamentUsage = quantities.count == values.count && quantities.count <= 64 &&
+            quantities.allSatisfy { $0.isFinite && $0 >= 0 } ? quantities : []
+        self.filamentTypes = profile.filament_type ?? []
+    }
+
+    static func readActivePlate(file: URL, reportedPlate: String?) throws -> ActivePlate? {
+        let archive = try Archive(url: file, accessMode: .read)
+        let plates = archive.filter {
+            $0.type == .file && $0.uncompressedSize > 0 &&
+                $0.path.range(of: #"^Metadata/plate_[1-9][0-9]*\.gcode$"#, options: .regularExpression) != nil
+        }
+        let plate = if let reportedPlate {
+            plates.first { $0.path == reportedPlate }
+        } else {
+            plates.count == 1 ? plates.first : nil
+        }
+        guard let plate else { return nil }
+        return readPlate(archive: archive, platePath: plate.path)
+    }
+
+    private static func readPlate(archive: Archive, platePath: String) -> ActivePlate {
+        let parts = readParts(archive: archive, platePath: platePath)
+        let number = platePath.dropFirst("Metadata/plate_".count).dropLast(".gcode".count)
+        let mask = readMetadata(archive, path: "Metadata/pick_\(number).png")
+            .flatMap { PlateMask(png: $0, ids: Set(parts.map(\.id))) }
+        let preview = mask == nil ? readMetadata(archive, path: "Metadata/top_\(number).png") : nil
+        return ActivePlate(parts: parts, mask: mask, preview: preview)
+    }
+
+    private static func readParts(archive: Archive, platePath: String) -> [Part] {
+        let plateNumber = Int(platePath.dropFirst("Metadata/plate_".count).dropLast(".gcode".count))
+        if let plateNumber, let xml = readMetadata(archive, path: "Metadata/slice_info.config") {
+            let parser = XMLParser(data: xml)
+            let reader = SlicePartReader()
+            parser.shouldResolveExternalEntities = false
+            parser.delegate = reader
+            if parser.parse(), let parts = reader.plates[plateNumber] {
+                return validated(parts)
+            }
+        }
+        let jsonPath = platePath.replacingOccurrences(of: ".gcode", with: ".json")
+        guard let json = readMetadata(archive, path: jsonPath),
+              let data = try? JSONDecoder().decode(PlateParts.self, from: json) else { return [] }
+        return validated(data.bbox_objects)
+    }
+
+    private static func readMetadata(_ archive: Archive, path: String) -> Data? {
+        guard let entry = archive[path], (1...4_194_304).contains(entry.uncompressedSize) else { return nil }
+        var contents = Data()
+        guard (try? archive.extract(entry, consumer: { contents.append($0) })) != nil else { return nil }
+        return contents
+    }
+
+    private static func validated(_ parts: [Part]) -> [Part] {
+        guard (1...256).contains(parts.count), parts.allSatisfy({ (1...Int(Int32.max)).contains($0.id) }),
+              Set(parts.map(\.id)).count == parts.count else { return [] }
+        return parts
+    }
+
+    private final class SlicePartReader: NSObject, XMLParserDelegate {
+        var plates: [Int: [Part]] = [:]
+        private var plate: Int?
+        private var parts: [Part] = []
+        private var inPlate = false
+
+        func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                    qualifiedName: String?, attributes: [String: String]) {
+            if name == "plate" {
+                inPlate = true
+                plate = nil
+                parts = []
+            } else if inPlate, name == "metadata", attributes["key"] == "index" {
+                plate = attributes["value"].flatMap(Int.init)
+            } else if inPlate, name == "object", let id = attributes["identify_id"].flatMap(Int.init) {
+                parts.append(Part(id: id, name: attributes["name"]))
+            }
+        }
+
+        func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+            if name == "plate" {
+                if let plate { plates[plate] = parts }
+                inPlate = false
+            }
+        }
+    }
+
+    private struct Profile: Decodable {
+        let printer_model: String?
+        let printer_settings_id: String?
+        let filament_type: [String]?
+        private enum Keys: String, CodingKey { case printer_model, printer_settings_id, filament_type }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: Keys.self)
+            printer_model = try container.decodeIfPresent(String.self, forKey: .printer_model)
+            printer_settings_id = try container.decodeIfPresent(String.self, forKey: .printer_settings_id)
+            filament_type = try? container.decode([String].self, forKey: .filament_type)
+        }
+    }
+
+    private enum JobError: LocalizedError {
+        case missingProfile, singlePlateRequired
+
+        var errorDescription: String? {
+            switch self {
+            case .missingProfile: L("Dit bestand heeft geen herkenbaar Bambu-printerprofiel.")
+            case .singlePlateRequired: L("Gebruik een gesliced 3MF-bestand met precies één bouwplaat.")
+            }
+        }
+    }
+}

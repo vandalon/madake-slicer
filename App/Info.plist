@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>Madake Slicer</string>
+    <key>MadakeSourceURL</key>
+    <string>$(MADAKE_SOURCE_URL)</string>
+    <key>MadakePrivacyURL</key>
+    <string>$(MADAKE_PRIVACY_URL)</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Madake Slicer gebruikt je lokale netwerk om de status van je 3D-printer te lezen en opdrachten rechtstreeks te versturen.</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>3D Model</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key><array>
+                <string>org.3mf.3mf</string>
+                <string>nl.printlan.stl</string>
+                <string>nl.printlan.obj</string>
+                <string>nl.printlan.step</string>
+                <string>nl.printlan.amf</string>
+                <string>nl.printlan.ply</string>
+            </array>
+        </dict>
+    </array>
+    <key>LSSupportsOpeningDocumentsInPlace</key><true/>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>org.3mf.3mf</string>
+            <key>UTTypeDescription</key><string>3MF Project</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+                <string>public.content</string>
+                <string>public.zip-archive</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>3mf</string></array>
+                <key>public.mime-type</key>
+                <array>
+                    <string>model/3mf</string>
+                    <string>application/vnd.ms-3mfdocument</string>
+                </array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>nl.printlan.stl</string>
+            <key>UTTypeDescription</key><string>STL Model</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>stl</string></array>
+                <key>public.mime-type</key><array><string>model/stl</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>nl.printlan.obj</string>
+            <key>UTTypeDescription</key><string>Wavefront OBJ Model</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>obj</string></array>
+                <key>public.mime-type</key><array><string>model/obj</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>nl.printlan.step</string>
+            <key>UTTypeDescription</key><string>STEP Model</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>step</string><string>stp</string></array>
+                <key>public.mime-type</key><array><string>model/step</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>nl.printlan.amf</string>
+            <key>UTTypeDescription</key><string>AMF Model</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>amf</string></array>
+                <key>public.mime-type</key><array><string>application/x-amf</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>nl.printlan.ply</string>
+            <key>UTTypeDescription</key><string>PLY Model</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>ply</string></array>
+                <key>public.mime-type</key><array><string>application/x-ply</string></array>
+            </dict>
+        </dict>
+    </array>
+</dict>
+</plist>
