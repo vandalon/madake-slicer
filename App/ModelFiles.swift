@@ -2,6 +2,29 @@ import Foundation
 import UniformTypeIdentifiers
 import ZIPFoundation
 
+final class ModelFile: Equatable, Sendable {
+    let url: URL
+    private let cleanup: URL?
+
+    init(_ url: URL, cleanup: URL? = nil) {
+        self.url = url
+        self.cleanup = cleanup
+    }
+
+    static func == (lhs: ModelFile, rhs: ModelFile) -> Bool { lhs.url == rhs.url }
+
+    static func temporary(named name: String) throws -> ModelFile {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        return ModelFile(folder.appendingPathComponent(name), cleanup: folder)
+    }
+
+    deinit {
+        if let cleanup { try? FileManager.default.removeItem(at: cleanup) }
+    }
+}
+
 enum ModelFiles {
     static let extensions = Set(["3mf", "stl", "obj", "step", "stp", "amf", "ply"])
 
@@ -12,7 +35,25 @@ enum ModelFiles {
         return declared + known.filter { !declared.contains($0) }
     }()
 
-    static func hasSTLHeader(_ url: URL) throws -> Bool {
+    static func inferredDownloadExtension(_ url: URL) throws -> String? {
+        if let archive = try? Archive(url: url, accessMode: .read, pathEncoding: nil) {
+            var contentTypes = false
+            var model = false
+            var modelsInZip = false
+            for entry in archive.prefix(4096) where entry.type == .file && entry.uncompressedSize > 0 {
+                let path = entry.path.lowercased()
+                contentTypes = contentTypes || path == "[content_types].xml"
+                model = model || (path.hasPrefix("3d/") && path.hasSuffix(".model")) ||
+                    PrinterJob.isSlicedPlate(entry)
+                modelsInZip = modelsInZip || extensions.contains(URL(fileURLWithPath: path).pathExtension)
+                if contentTypes && model { return "3mf" }
+            }
+            return modelsInZip ? "zip" : nil
+        }
+        return try hasSTLHeader(url) ? "stl" : nil
+    }
+
+    private static func hasSTLHeader(_ url: URL) throws -> Bool {
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
@@ -68,7 +109,8 @@ struct DownloadedModelArchive: Identifiable, Sendable {
         guard let entry = archive[model.path], entry.type == .file,
               (1...Self.maximumFileSize).contains(entry.uncompressedSize) else { throw ArchiveError.noModels }
         // Use the display name only. The archive path never becomes a path on disk.
-        let folder = url.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let folder = url.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let output = folder.appendingPathComponent(model.name)
         let files = FileManager.default
         try files.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -188,6 +230,7 @@ struct GeometryMaterial: Identifiable, Sendable {
         let inherits: String?
         let compatible_printers: [String]?
         let filament_type: [String]?
+        let instantiation: String?
     }
 
     private static let filamentRoot = Bundle.main.resourceURL?
@@ -212,25 +255,28 @@ struct GeometryMaterial: Identifiable, Sendable {
         return nil
     }
 
-    private static let generic: [Filament] = {
+    private static let installed: [Filament] = {
         guard let filamentRoot,
               let urls = try? FileManager.default.contentsOfDirectory(at: filamentRoot, includingPropertiesForKeys: nil)
         else { return [] }
-        let names = ["Generic PLA", "Generic PETG", "Generic ABS", "Generic ASA", "Generic TPU"]
         return urls.compactMap { url in
-            let name = url.deletingPathExtension().lastPathComponent
-            guard url.pathExtension == "json", names.contains(where: { name.hasPrefix($0 + " @") }) else { return nil }
-            return filament(named: name)
+            guard url.pathExtension == "json",
+                  let preset = filament(named: url.deletingPathExtension().lastPathComponent),
+                  preset.instantiation == "true" else { return nil }
+            return preset
         }
     }()
 
     static func choices(for machine: GeometryMachine) -> [Self] {
         let defaults = machine.default_filament_profile.compactMap(filament(named:)).compactMap(material(for:))
-        let others = generic.filter { $0.compatible_printers?.contains(machine.name) == true }
+        let others = installed.filter { $0.compatible_printers?.contains(machine.name) == true }
             .compactMap(material(for:))
-            .sorted { $0.title < $1.title }
+            .sorted {
+                let order = $0.title.localizedStandardCompare($1.title)
+                return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+            }
         var seen = Set<String>()
-        return (defaults + others).filter { seen.insert($0.title).inserted }
+        return (defaults + others).filter { seen.insert($0.id).inserted }
     }
 }
 

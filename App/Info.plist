@@ -4,6 +4,13 @@
 <dict>
     <key>CFBundleDisplayName</key>
     <string>Madake Slicer</string>
+    <key>UISupportedInterfaceOrientations~ipad</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationPortraitUpsideDown</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
     <key>MadakeSourceURL</key>
     <string>$(MADAKE_SOURCE_URL)</string>
     <key>MadakePrivacyURL</key>

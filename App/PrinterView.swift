@@ -22,6 +22,7 @@ struct PrinterView: View {
     @AppStorage("printerAutoConnect") private var autoConnect = true
     @AppStorage("printerAutoPlayCamera") private var autoPlayCamera = false
     @State private var autoPlayDismissed = false
+    @State private var dashboardWidth: CGFloat = 0
     @State private var externalCamera: ExternalCameraStream?
     @State private var cameraAddress = ""
     @State private var cameraUsername = ""
@@ -32,9 +33,11 @@ struct PrinterView: View {
     @State private var accessCode = ""
     @State private var credentialWarning = false
     @State private var restoredConnection = false
+    @State private var savedConnectionSerial: String?
     @State private var restoredPanel = false
     @AppStorage("printLANLastPrinterPanel") private var lastPanel = ""
-    @State private var confirmStop = false
+    @State private var stopJobID: UUID?
+    @State private var nozzleConfirmed = false
     @State private var showCamera = false
     @State private var snapshot: UIImage?
     @State private var snapshotTime: Date?
@@ -43,13 +46,12 @@ struct PrinterView: View {
     @State private var openingDemo = false
     @State private var showDemo = false
     @State private var skippedParts: Set<Int> = []
-    @State private var confirmSkip = false
+    @State private var skipJobID: UUID?
     @State private var showSkipParts = false
     @State private var showSkipPartList = false
     @State private var selectedHeater: HeaterSelection?
     @State private var selectedSlot: PrinterAMSSlot?
     @State private var selectedDryer: DryerSelection?
-    @State private var showPartImporter = false
     @AppStorage("printLANLanguage") private var language = "en"
 
     private var safetySection: some View {
@@ -146,6 +148,8 @@ struct PrinterView: View {
         connection.status != nil && (connection.phase == .connected || connection.phase == .reconnecting)
     }
 
+    private var wideDashboard: Bool { dashboardWidth >= 690 && !dynamicTypeSize.isAccessibilitySize }
+
     var body: some View {
         NavigationStack {
             ScrollViewReader { reader in
@@ -168,11 +172,14 @@ struct PrinterView: View {
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
-                            .frame(maxWidth: 700)
+                            .frame(maxWidth: wideDashboard ? 1100 : 700)
                             .frame(maxWidth: .infinity)
                             .background {
                                 PrinterScrollBoundary().allowsHitTesting(false)
                             }
+                        }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
+                            dashboardWidth = $0
                         }
                     } else if connection.isDemo {
                         ContentUnavailableView(L("Voorbeeldgegevens konden niet worden geladen."), systemImage: "printer")
@@ -185,7 +192,7 @@ struct PrinterView: View {
                                 .id(job.id)
                             }
                             latestFailureSummary
-                            if connection.phase == .connecting {
+                            if connection.phase == .connecting || connection.phase == .reconnecting {
                                 Section {
                                     ProgressView(L("Verbinden met printer…"))
                                     Button(L("Annuleer"), role: .cancel, action: disconnect)
@@ -271,7 +278,8 @@ struct PrinterView: View {
                                 NavigationLink {
                                     SavedPrintsView(connection: connection) { savedJob in
                                         var choices: [Int: Int] = [:]
-                                        AMSAssignmentPicker.suggest(types: savedJob.filamentTypes, indices: savedJob.usedFilaments,
+                                        AMSAssignmentPicker.suggest(types: savedJob.filamentTypes, colors: savedJob.filamentColors,
+                                                                    indices: savedJob.usedFilaments,
                                                                     slots: connection.status?.amsSlots ?? [], assignments: &choices)
                                         printOptions = nil
                                         assignments = choices
@@ -337,7 +345,7 @@ struct PrinterView: View {
             .sheet(item: $selectedHeater) { selection in
                 NavigationStack {
                     PrinterValueEditor(title: selection.heater.title, unit: "°C", initial: selection.target,
-                                       limit: selection.heater.max, step: 5) { degrees in
+                                       limit: selection.heater.maximum(for: displayModel), step: 5) { degrees in
                         connection.setTemperature(selection.heater, degrees: degrees, model: displayModel)
                     }
                     .toolbar {
@@ -388,13 +396,6 @@ struct PrinterView: View {
                             Button(L("Probeer opnieuw"), systemImage: "arrow.clockwise") {
                                 Task { await connection.loadActiveParts() }
                             }
-                            Button(L("Open actief printbestand"), systemImage: "folder") {
-                                showPartImporter = true
-                            }
-                            if let title = connection.status?.file, !title.isEmpty {
-                                Text(String(format: L("Kies exact het geslicete 3MF-bestand van %@."), title))
-                                    .font(.footnote).foregroundStyle(.secondary)
-                            }
                         } else {
                             let plate = connection.activePartPlate
                             if plate?.mask != nil {
@@ -428,14 +429,13 @@ struct PrinterView: View {
                     }
                     .onChange(of: connection.status?.activePartJob) { _, _ in
                         skippedParts.removeAll()
+                        skipJobID = nil
                     }
                     .onChange(of: connection.skippableParts.map(\.id)) { _, ids in
                         skippedParts.formIntersection(ids)
                     }
-                    .task { await connection.loadActiveParts() }
-                    .fileImporter(isPresented: $showPartImporter,
-                                  allowedContentTypes: [UTType(importedAs: "org.3mf.3mf")]) { result in
-                        if case .success(let url) = result { Task { await connection.importActiveParts(url) } }
+                    .task(id: connection.endpoint == nil ? nil : connection.status?.activePartJob) {
+                        await connection.loadActiveParts()
                     }
                     .navigationTitle(L("Onderdelen overslaan"))
                     .navigationBarTitleDisplayMode(.inline)
@@ -448,10 +448,12 @@ struct PrinterView: View {
                             Button(L("Klaar")) { showSkipParts = false }
                         }
                     }
-                    .confirmationDialog(L("Geselecteerde onderdelen overslaan?"), isPresented: $confirmSkip,
-                                        titleVisibility: .visible) {
+                    .confirmationDialog(L("Geselecteerde onderdelen overslaan?"), isPresented: Binding(
+                        get: { skipJobID != nil },
+                        set: { if !$0 { skipJobID = nil } }
+                    ), titleVisibility: .visible, presenting: skipJobID) { jobID in
                         Button(L("Onderdelen overslaan"), role: .destructive) {
-                            if connection.skipParts(skippedParts) { skippedParts.removeAll() }
+                            if connection.skipParts(skippedParts, jobID: jobID) { skippedParts.removeAll() }
                         }
                     }
                 }
@@ -468,10 +470,18 @@ struct PrinterView: View {
                 reconnectIfEnabled()
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active, restoredConnection { reconnectIfEnabled() }
+                if phase == .active, restoredConnection {
+                    if connection.phase == .connected { connection.refresh() }
+                    else { reconnectIfEnabled() }
+                }
             }
+            .onReceive(connection.$status) { status in restorePanelIfReady(status) }
             .onChange(of: visiblePanel) { _, panel in
-                if restoredPanel { lastPanel = panel }
+                if panel.isEmpty, connection.phase == .disconnected, lastPanel != "options" { return }
+                if restoredPanel || !panel.isEmpty {
+                    restoredPanel = true
+                    lastPanel = panel
+                }
             }
             .onChange(of: serial) { _, _ in if !connection.isDemo { loadCode() } }
             .onChange(of: cameraAccount, initial: true) { _, account in
@@ -487,11 +497,18 @@ struct PrinterView: View {
             .onChange(of: autoPlayCamera) { _, _ in
                 autoPlayDismissed = false
             }
-            .onChange(of: job?.id) { _, _ in skippedParts.removeAll() }
+            .onChange(of: job?.id) { _, _ in
+                nozzleConfirmed = false
+                skippedParts.removeAll()
+            }
+            .onChange(of: connection.status?.controlJobID) { _, id in
+                if stopJobID != id { stopJobID = nil }
+            }
             .onChange(of: connection.status?.hasAMS == true) { hadAMS, hasAMS in
                 guard !hadAMS, hasAMS, let job, let status = connection.status, assignments.isEmpty else { return }
                 useAMS = true
-                AMSAssignmentPicker.suggest(types: job.filamentTypes, indices: job.usedFilaments,
+                AMSAssignmentPicker.suggest(types: job.filamentTypes, colors: job.filamentColors,
+                                            indices: job.usedFilaments,
                                             slots: status.amsSlots, assignments: &assignments)
             }
             .onChange(of: connection.confirmedStartedJobID, initial: true) { _, startedID in
@@ -499,13 +516,18 @@ struct PrinterView: View {
                     job = nil
                 }
             }
-            .onChange(of: connection.phase) { previous, phase in
+            .onChange(of: connection.phase) { _, phase in
                 guard !connection.isDemo else { return }
                 if phase == .disconnected {
+                    savedConnectionSerial = nil
+                    restoredPanel = false
                     resetPrinterControls()
-                } else if phase == .connected, previous != .reconnecting, let endpoint = connection.endpoint {
-                    rememberPrinter(host: endpoint.host, serial: endpoint.serial)
-                    credentialWarning = !PrinterCodeStore.save(endpoint.code, serial: endpoint.serial)
+                } else if phase == .connected, let endpoint = connection.endpoint {
+                    if savedConnectionSerial != endpoint.serial {
+                        rememberPrinter(host: endpoint.host, serial: endpoint.serial)
+                        credentialWarning = !PrinterCodeStore.save(endpoint.code, serial: endpoint.serial)
+                        if !credentialWarning { savedConnectionSerial = endpoint.serial }
+                    }
                     restorePanelIfReady()
                 }
             }
@@ -514,9 +536,12 @@ struct PrinterView: View {
             } message: {
                 Text(L("Je kunt de printer nu gebruiken. Na een herstart moet je de code mogelijk opnieuw invoeren."))
             }
-            .confirmationDialog(L("Lopende print stoppen?"), isPresented: $confirmStop, titleVisibility: .visible) {
-                Button(L("Stop print"), role: .destructive) { connection.send(.stop) }
-            } message: {
+            .confirmationDialog(L("Lopende print stoppen?"), isPresented: Binding(
+                get: { stopJobID != nil },
+                set: { if !$0 { stopJobID = nil } }
+            ), titleVisibility: .visible, presenting: stopJobID) { jobID in
+                Button(L("Stop print"), role: .destructive) { connection.stop(jobID: jobID) }
+            } message: { _ in
                 Text(L("Een gestopte print kan niet worden hervat."))
             }
         }
@@ -542,7 +567,7 @@ struct PrinterView: View {
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.secondary)
             Button(L("Selectie overslaan"), systemImage: "forward", role: .destructive) {
-                confirmSkip = true
+                skipJobID = connection.status?.controlJobID
             }
             .buttonStyle(PrintLANPrimaryButton())
             .disabled(skippedParts.isEmpty || skippedParts.count >= total)
@@ -568,15 +593,14 @@ struct PrinterView: View {
         return ""
     }
 
-    private func restorePanelIfReady() {
+    private func restorePanelIfReady(_ newStatus: PrinterStatus? = nil) {
         guard !restoredPanel else { return }
         if lastPanel.isEmpty || lastPanel == "options" {
             restoredPanel = true
             showSettings = lastPanel == "options"
             return
         }
-        guard let status = connection.status, connection.phase == .connected else { return }
-        restoredPanel = true
+        guard let status = newStatus ?? connection.status, connection.phase == .connected else { return }
         let route = lastPanel.split(separator: ":", maxSplits: 1).map(String.init)
         let parameter = route.count == 2 ? route[1] : ""
         switch route.first {
@@ -605,9 +629,15 @@ struct PrinterView: View {
                 heater = nil
             }
             if let heater { selectedHeater = HeaterSelection(heater: heater, target: status.targets[heater]) }
-        default: break
+        default:
+            restoredPanel = true
+            lastPanel = ""
+            return
         }
-        lastPanel = visiblePanel
+        if !visiblePanel.isEmpty {
+            restoredPanel = true
+            lastPanel = visiblePanel
+        }
     }
 
     @ViewBuilder
@@ -718,6 +748,7 @@ struct PrinterView: View {
     }
 
     private func connect() {
+        savedConnectionSerial = nil
         connection.connect(host: host.trimmingCharacters(in: .whitespacesAndNewlines),
                            serial: serial.trimmingCharacters(in: .whitespacesAndNewlines),
                            accessCode: accessCode.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -730,7 +761,7 @@ struct PrinterView: View {
 
     private func rememberPrinter(host: String, serial: String) {
         let host = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let serial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serial = serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !host.isEmpty, !serial.isEmpty else { return }
         let printer = SavedPrinter(host: host, serial: serial, model: model)
         var printers = savedPrinters
@@ -824,14 +855,24 @@ struct PrinterView: View {
             }
             Button(L("Annuleer upload"), role: .cancel, action: connection.cancelUpload)
         } else if connection.uploadedJobID == job.id {
-            Label(L("Upload gecontroleerd"), systemImage: "checkmark.circle")
+            if connection.usesPrinterCopy(job) {
+                Label(L("Opgeslagen op deze printer"), systemImage: "checkmark.circle")
+                Button(L("Upload een nieuwe kopie"), systemImage: "square.and.arrow.up") {
+                    connection.upload(job, configuredModel: model, reusePrinterCopy: false)
+                }
+                .disabled(connection.phase != .connected || connection.uploadingJobID != nil)
+            } else {
+                Label(L("Upload gecontroleerd"), systemImage: "checkmark.circle")
+            }
             filamentControls(job)
         } else if !FTPSBridge.isAvailable {
             Text(L("De FTPS-bibliotheek ontbreekt in deze build.")).foregroundStyle(.secondary)
         } else if model != job.model {
             Text(String(format: L("Kies %@ bij het koppelen van de printer."), job.model)).foregroundStyle(.secondary)
         } else if connection.phase == .connected {
-            Button(L("Upload naar printer"), systemImage: "square.and.arrow.up") {
+            let storedHere = job.printerCopy?.serial == connection.selectedPrinterSerial && job.printerCopy != nil
+            Button(L(storedHere ? "Gebruik opgeslagen print" : "Upload naar printer"),
+                   systemImage: storedHere ? "shippingbox" : "square.and.arrow.up") {
                 connection.upload(job, configuredModel: model)
             }
             .buttonStyle(PrintLANPrimaryButton())
@@ -925,7 +966,8 @@ struct PrinterView: View {
     private func resetPrinterControls() {
         assignments = [:]
         useAMS = false
-        confirmStop = false
+        stopJobID = nil
+        nozzleConfirmed = false
         showCamera = false
         autoPlayDismissed = false
         snapshot = nil
@@ -1080,6 +1122,28 @@ struct PrinterView: View {
 
     @ViewBuilder
     private func filamentControls(_ job: PrinterJob) -> some View {
+        if connection.nozzleCheck(for: job) == .unknown {
+            Toggle(L("De gemonteerde nozzlemaat komt overeen met dit printpakket"), isOn: $nozzleConfirmed)
+        }
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let restriction = connection.startRestriction(for: job, configuredModel: model,
+                                                          nozzleConfirmed: nozzleConfirmed, now: context.date)
+            VStack(alignment: .leading, spacing: 8) {
+                startControls(job, restriction: restriction)
+                if let restriction {
+                    Text(restriction).font(.footnote).foregroundStyle(.secondary)
+                    if connection.phase == .connected,
+                       let status = connection.status, context.date.timeIntervalSince(status.updatedAt) >= 30 {
+                        Button(L("Vernieuw status"), systemImage: "arrow.clockwise", action: connection.refresh)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func startControls(_ job: PrinterJob, restriction: String?) -> some View {
+        let hasAMS = connection.status?.hasAMS == true
         if let status = connection.status, status.hasAMS {
             Toggle(L("Gebruik AMS"), isOn: Binding(
                 get: { useAMS },
@@ -1087,7 +1151,8 @@ struct PrinterView: View {
                     useAMS = enabled
                     if enabled {
                         assignments = assignments.filter { $0.value >= 0 }
-                        AMSAssignmentPicker.suggest(types: job.filamentTypes, indices: job.usedFilaments,
+                        AMSAssignmentPicker.suggest(types: job.filamentTypes, colors: job.filamentColors,
+                                                    indices: job.usedFilaments,
                                                     slots: status.amsSlots, assignments: &assignments)
                     }
                 }
@@ -1101,20 +1166,23 @@ struct PrinterView: View {
                                         onExternal: { assignments = [index: AMSAssignmentPicker.externalSpool]; useAMS = false })
                 }
                 Button(L("Start met AMS"), systemImage: "play") {
-                    connection.start(job, configuredModel: model, assignments: assignments, options: printOptions ?? printDefaults)
+                    connection.start(job, configuredModel: model, assignments: assignments,
+                                     options: printOptions ?? printDefaults, nozzleConfirmed: nozzleConfirmed)
                 }
                     .buttonStyle(PrintLANPrimaryButton())
-                    .disabled(!connection.canStartWithAMS(job, assignments: assignments))
+                    .disabled(restriction != nil || !connection.canStartWithAMS(job, assignments: assignments))
             }
         }
-        if !useAMS && job.canStartWithoutAMS {
+        if (!useAMS || !hasAMS) && job.canStartWithoutAMS {
             Button(L("Start vanaf externe spoel"), systemImage: "play") {
-                connection.start(job, configuredModel: model, assignments: [:], options: printOptions ?? printDefaults)
+                connection.start(job, configuredModel: model, assignments: [:],
+                                 options: printOptions ?? printDefaults, nozzleConfirmed: nozzleConfirmed)
             }
                 .buttonStyle(PrintLANPrimaryButton())
+                .disabled(restriction != nil)
         } else if job.usedFilaments.isEmpty {
             Text(L("Het filamentverbruik van dit pakket kon niet worden vastgesteld.")).foregroundStyle(.secondary)
-        } else if !useAMS && !job.canStartWithoutAMS {
+        } else if (!useAMS || !hasAMS) && !job.canStartWithoutAMS {
             Text(L("Kies AMS-slots voor de gebruikte filamenten.")).foregroundStyle(.secondary)
         }
     }
@@ -1212,17 +1280,28 @@ struct PrinterView: View {
             latestFailureSummary
             printerDiagnostics(status)
             if status.isPrinting || status.isPaused { printProgress(status) }
-            camera(status).disabled(connection.phase == .reconnecting)
-            if status.isPrinting || status.isPaused {
-                printActions(status).disabled(connection.phase == .reconnecting)
-            }
-            filamentAndTemperatures(status)
-                .disabled(connection.phase == .reconnecting)
-            if let message = connection.bedTemperatureMessage {
-                Text(message).font(.footnote).foregroundStyle(.secondary)
-                if let rejection = connection.bedTemperatureRejection {
-                    PrinterReplyDetails(rejection: rejection)
+            let layout = wideDashboard
+                ? AnyLayout(HStackLayout(alignment: .top, spacing: 16))
+                : AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+            layout {
+                VStack(alignment: .leading, spacing: 10) {
+                    camera(status).disabled(connection.phase == .reconnecting)
+                    if status.isPrintInProgress {
+                        printActions(status).disabled(connection.phase == .reconnecting)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 10) {
+                    filamentAndTemperatures(status)
+                        .disabled(connection.phase == .reconnecting)
+                    if let message = connection.bedTemperatureMessage {
+                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                        if let rejection = connection.bedTemperatureRejection {
+                            PrinterReplyDetails(rejection: rejection)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             TimelineView(.periodic(from: .now, by: 5)) { context in
                 if !connection.isDemo, connection.phase == .connected,
@@ -1327,8 +1406,9 @@ struct PrinterView: View {
             if let activity = PrinterStatus.activity(forStage: failure.stage) {
                 Text(String(format: L("Laatste activiteit: %@"), activity)).font(.footnote)
             }
-            if let alert = failure.relatedErrors.first(where: \.isInvalidSliceAlert),
-               let description = diagnosticMessage(alert, deviceType: diagnosticDeviceType) {
+            if let description = failure.relatedErrors.sorted(by: {
+                $0.isInvalidSliceAlert && !$1.isInvalidSliceAlert
+            }).lazy.compactMap({ diagnosticMessage($0, deviceType: diagnosticDeviceType) }).first {
                 Text(description).font(.footnote)
             } else if let fault = failure.fault {
                 Text(diagnosticMessage(fault, deviceType: diagnosticDeviceType) ??
@@ -1639,15 +1719,16 @@ struct PrinterView: View {
                     actionLabel(status.isPaused ? L("Hervat") : L("Pauze"),
                                 icon: status.isPaused ? "play.fill" : "pause.fill")
                 }
-                .disabled(stale)
+                .disabled(stale || status.isPreparing)
                 Button { showSkipParts = true } label: {
                     actionLabel(L("Onderdelen overslaan"), icon: "forward")
                 }
-                Button(role: .destructive) { confirmStop = true } label: {
+                .disabled(status.isPreparing)
+                Button(role: .destructive) { stopJobID = status.controlJobID } label: {
                     actionLabel(L("Stop"), icon: "stop.fill")
                 }
                 .tint(.red)
-                .disabled(stale || connection.stopFeedback == .waiting)
+                .disabled(stale || status.controlJobID == nil || connection.stopFeedback == .waiting)
                 Menu {
                     ForEach(PrinterSpeed.allCases, id: \.rawValue) { option in
                         Button {
@@ -2100,7 +2181,7 @@ struct PrinterView: View {
     private func temperatureControl(_ heater: PrinterHeater, target: Int?, current: Int? = nil) -> some View {
         NavigationLink {
             PrinterValueEditor(title: heater.title, unit: "°C", initial: target,
-                               limit: heater.max, step: 5) { connection.setTemperature(heater, degrees: $0, model: displayModel) }
+                               limit: heater.maximum(for: displayModel), step: 5) { connection.setTemperature(heater, degrees: $0, model: displayModel) }
         } label: {
             let values = [current.map(String.init), target.map(String.init)].compactMap { $0 }
             LabeledContent(heater.title, value: values.isEmpty ? "—" : values.joined(separator: " / ") + " °C")
@@ -2313,6 +2394,7 @@ private struct AMSFilamentEditor: View {
     @State private var confirmLoad = false
     @State private var confirmUnload = false
     @State private var saveFeedback: String?
+    @State private var saveSequence: String?
 
     private var filamentActions: [PrinterFilamentAction] { connection.filamentActions(for: slot) }
     private var loadActions: [PrinterFilamentAction] { filamentActions.filter { $0 != .unload } }
@@ -2365,26 +2447,29 @@ private struct AMSFilamentEditor: View {
                     ForEach(profiles) { profile in Text(profile.name).tag(profile.id) }
                 }
                 ColorPicker(L("Kleur"), selection: $color, supportsOpacity: false)
-                Button(L("Bewaar filament"), systemImage: "checkmark") {
-                    guard let profile = profiles.first(where: { $0.id == selected }) else { return }
-                    guard let hex = color.filamentHex else { return }
-                    if connection.setFilament(slot, profile: profile, color: hex) {
-                        dismiss()
-                    } else {
+                Button {
+                    guard let profile = profiles.first(where: { $0.id == selected }),
+                          let hex = color.filamentHex else { return }
+                    saveFeedback = nil
+                    saveSequence = connection.setFilament(slot, profile: profile, color: hex)
+                    if saveSequence == nil {
                         saveFeedback = settingsRestriction ?? L("Instelling kon niet worden verstuurd.")
                         connection.refresh()
                     }
+                } label: {
+                    if saveSequence != nil { ProgressView() }
+                    else { Label(L("Bewaar filament"), systemImage: "checkmark") }
                 }
                 .disabled(selected.isEmpty || color.filamentHex == nil)
             }
-            .disabled(settingsRestriction != nil)
+            .disabled(settingsRestriction != nil || saveSequence != nil)
             if !slot.isExternal {
                 Section {
                     Button(L("Lees RFID opnieuw"), systemImage: "wave.3.right") { confirmScan = true }
                 }
                 .disabled(settingsRestriction != nil || connection.status?.isChangingFilament != false)
             }
-            if let feedback = settingsRestriction ?? saveFeedback {
+            if let feedback = saveFeedback ?? settingsRestriction {
                 Text(feedback)
                     .foregroundStyle(.secondary)
                 if !connection.isDemo, connection.phase == .connected {
@@ -2396,6 +2481,12 @@ private struct AMSFilamentEditor: View {
             }
         }
         .navigationTitle(slot.label)
+        .onChange(of: connection.spoolSaveReply?.sequence) {
+            guard let reply = connection.spoolSaveReply, reply.sequence == saveSequence else { return }
+            saveSequence = nil
+            if let error = reply.error { saveFeedback = error }
+            else { dismiss() }
+        }
         .onAppear {
             selected = profiles.first { $0.id == slot.profileID }?.id ?? ""
             color = slot.color.flatMap(Color.init(filamentHex:)) ?? .white
@@ -2478,11 +2569,14 @@ private struct AMSDryerEditor: View {
         return AMSDryingPreset.temperature(for: material, dryer: dryer)
     }
 
-    private var temperatureLimit: Int {
-        dryer.map { AMSDryingPreset.temperatureLimit(for: $0, materials: materials) } ?? 65
+    private var temperatureLimit: Int? {
+        guard let dryer, let status = connection.status else { return nil }
+        return AMSDryingPreset.temperatureLimit(for: dryer, slots: status.amsSlots,
+                                               occupancy: status.amsOccupancy)
     }
 
     private func changeTemperature(_ difference: Int) {
+        guard let temperatureLimit else { return }
         temperature = max(35, min(temperatureLimit, (temperature ?? 40) + difference))
     }
 
@@ -2490,7 +2584,7 @@ private struct AMSDryerEditor: View {
         if let restriction = connection.dryingRestriction(unit: unit, starting: true) { return restriction }
         if materials.isEmpty { return L("De AMS heeft nog geen materiaal gemeld. Controleer het filamentprofiel of lees de spoel opnieuw.") }
         if !materials.contains(material) { return L("Kies een materiaal om te drogen.") }
-        if temperature.map({ !(35...temperatureLimit).contains($0) }) ?? true {
+        guard let temperature, let temperatureLimit, (35...temperatureLimit).contains(temperature) else {
             return L("Stel de droogtemperatuur in.")
         }
         return nil
@@ -2513,7 +2607,7 @@ private struct AMSDryerEditor: View {
                 }
                 Stepper(L("Temperatuur") + " " + (temperature.map { "\($0) °C" } ?? "—"),
                         onIncrement: { changeTemperature(5) }, onDecrement: { changeTemperature(-5) })
-                    .disabled(material.isEmpty)
+                    .disabled(material.isEmpty || temperatureLimit == nil)
                 Stepper(L("Duur in uren") + " \(hours)", value: $hours, in: AMSDryingPreset.allowedHours)
                 Toggle(L("Spoelen draaien"), isOn: $rotate)
                 HStack(spacing: 12) {
@@ -2536,7 +2630,7 @@ private struct AMSDryerEditor: View {
                 .printLANGlassControls()
             } footer: {
                 if let startRestriction { Text(startRestriction) }
-                if let suggestedTemperature, suggestedTemperature > temperatureLimit {
+                if let suggestedTemperature, let temperatureLimit, suggestedTemperature > temperatureLimit {
                     Text(L("Een andere spoel in deze AMS heeft een lagere droogtemperatuur."))
                 }
             }
@@ -2549,10 +2643,10 @@ private struct AMSDryerEditor: View {
             if !available.contains(material) { material = available.count == 1 ? available[0] : "" }
         }
         .onChange(of: material, initial: true) { _, _ in
-            temperature = suggestedTemperature.map { min($0, temperatureLimit) }
+            temperature = suggestedTemperature.flatMap { suggested in temperatureLimit.map { min(suggested, $0) } }
         }
         .onChange(of: temperatureLimit) { _, limit in
-            if let current = temperature, current > limit { temperature = limit }
+            temperature = limit.flatMap { limit in (temperature ?? suggestedTemperature).map { min($0, limit) } }
         }
         .confirmationDialog(L("Filament drogen starten?"), isPresented: $confirmStart, titleVisibility: .visible) {
             Button(L("Start drogen")) {
@@ -2685,13 +2779,26 @@ struct SavedPrintsView: View {
 struct AMSAssignmentPicker: View {
     static let externalSpool = -2
 
-    static func suggest(types: [String], indices: [Int], slots: [PrinterAMSSlot], assignments: inout [Int: Int]) {
+    static func suggest(types: [String], colors: [String] = [], indices: [Int], slots: [PrinterAMSSlot],
+                        assignments: inout [Int: Int]) {
+        func rgb(_ value: String?) -> String? {
+            guard let value else { return nil }
+            let hex = value.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "#")))
+            guard [6, 8].contains(hex.count), hex.allSatisfy(\.isHexDigit) else { return nil }
+            return hex.prefix(6).uppercased()
+        }
         var assignedSlots = Set(indices.compactMap { assignments[$0] })
-        for index in indices where assignments[index] == nil && types.indices.contains(index) && !types[index].isEmpty {
-            let matches = slots.filter { $0.material.caseInsensitiveCompare(types[index]) == .orderedSame }
-            if let slot = matches.first(where: { !assignedSlots.contains($0.id) }) ?? matches.first {
-                assignments[index] = slot.id
-                assignedSlots.insert(slot.id)
+        // Reserve exact color matches before filling slots by material.
+        for requireColor in [true, false] {
+            for index in indices where assignments[index] == nil && types.indices.contains(index) && !types[index].isEmpty {
+                let color = colors.indices.contains(index) ? rgb(colors[index]) : nil
+                if let slot = slots.first(where: {
+                    !assignedSlots.contains($0.id) && $0.material.caseInsensitiveCompare(types[index]) == .orderedSame &&
+                        (!requireColor || (color != nil && rgb($0.color) == color))
+                }) {
+                    assignments[index] = slot.id
+                    assignedSlots.insert(slot.id)
+                }
             }
         }
     }

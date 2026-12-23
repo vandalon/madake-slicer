@@ -17,9 +17,10 @@ NS_ASSUME_NONNULL_BEGIN
              serial:(NSString *)serial
                code:(NSString *)code
                  ca:(NSURL *)ca
+           maximumBytes:(int64_t)maximumBytes
            progress:(NSProgress *)progress
               error:(NSError **)error
-    NS_SWIFT_NAME(download(path:to:host:serial:code:ca:progress:));
+    NS_SWIFT_NAME(download(path:to:host:serial:code:ca:maximumBytes:progress:));
 
 + (BOOL)listDirectory:(NSString *)path
                    to:(NSURL *)file

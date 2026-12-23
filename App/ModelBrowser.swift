@@ -1,5 +1,4 @@
 import Combine
-import SafariServices
 import SwiftUI
 import WebKit
 
@@ -27,14 +26,14 @@ enum ModelSite: String, CaseIterable, Identifiable {
 
 struct ModelBrowser: View {
     let site: ModelSite
-    let importFile: (URL) -> Void
-    @Environment(\.dismiss) private var dismiss
+    let importFile: (ModelFile) -> Void
     @Environment(\.openURL) private var openURL
     @State private var webView = ModelWebView.makeBrowser()
     @State private var message: String?
     @State private var downloading = false
     @State private var canGoBack = false
     @State private var canGoForward = false
+    @State private var showPasskeyHelp = false
     @State private var archive: DownloadedModelArchive?
     @State private var archiveTask: Task<Void, Never>?
     @State private var archivedFileToImport: URL?
@@ -50,7 +49,7 @@ struct ModelBrowser: View {
         .onReceive(webView.publisher(for: \.canGoForward)) { canGoForward = $0 }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button(L("Inloggen met passkey"), systemImage: "key", action: openPasskeyBrowser)
+                Button(L("Inloggen met passkey"), systemImage: "key") { showPasskeyHelp = true }
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu(L("Browseropties"), systemImage: "safari") {
@@ -121,7 +120,13 @@ struct ModelBrowser: View {
         }
         .onDisappear {
             archiveTask?.cancel()
-            if let archiveToRemove { try? FileManager.default.removeItem(at: archiveToRemove) }
+            if let archiveToRemove { try? FileManager.default.removeItem(at: archiveToRemove.deletingLastPathComponent()) }
+        }
+        .alert(L("Inloggen met passkey"), isPresented: $showPasskeyHelp) {
+            Button(L("Open in externe browser"), action: openPasskeyBrowser)
+            Button(L("Annuleer"), role: .cancel) {}
+        } message: {
+            Text(L("Log in en download het model in je browser. Pak een ZIP-bestand uit in Bestanden en deel het model met Madake."))
         }
         .alert(L("Download"), isPresented: Binding(
             get: { message != nil },
@@ -134,13 +139,12 @@ struct ModelBrowser: View {
     }
 
     private func importDownloadedModel(_ file: URL) {
-        importFile(file)
-        dismiss()
+        importFile(ModelFile(file, cleanup: file.deletingLastPathComponent()))
     }
 
     private func handleDownload(_ file: URL) {
         guard archiveTask == nil, archive == nil else {
-            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
             return
         }
         guard file.pathExtension.lowercased() == "zip" else {
@@ -192,7 +196,7 @@ struct ModelBrowser: View {
     }
 
     private func finishArchiveSelection() {
-        if let archiveToRemove { try? FileManager.default.removeItem(at: archiveToRemove) }
+        if let archiveToRemove { try? FileManager.default.removeItem(at: archiveToRemove.deletingLastPathComponent()) }
         archiveToRemove = nil
         if let archivedFileToImport {
             self.archivedFileToImport = nil
@@ -201,15 +205,12 @@ struct ModelBrowser: View {
     }
 
     private func openPasskeyBrowser() {
-        guard let root = webView.window?.rootViewController else { return }
-        var presenter = root
-        while let presented = presenter.presentedViewController { presenter = presented }
         let currentPage = webView.url.flatMap { url -> URL? in
             // Start a fresh sign-in at the model site if the embedded view is on an identity provider.
             guard url.scheme == "https", url.host() == site.url.host() else { return nil }
             return url
         }
-        presenter.present(SFSafariViewController(url: currentPage ?? site.url), animated: true)
+        openURL(currentPage ?? site.url)
     }
 }
 
@@ -284,6 +285,10 @@ private struct ModelWebView: UIViewRepresentable {
             case "application/zip", "application/x-zip-compressed": "zip"
             case "model/stl", "application/sla", "application/x-stl": "stl"
             case "model/3mf", "application/vnd.ms-package.3dmanufacturing-3dmodel+xml": "3mf"
+            case "model/obj", "application/x-wavefront-obj": "obj"
+            case "model/step", "application/step", "application/x-step": "step"
+            case "model/amf", "application/x-amf": "amf"
+            case "model/ply", "application/x-ply": "ply"
             default: nil
             }
         }
@@ -382,12 +387,12 @@ private struct ModelWebView: UIViewRepresentable {
             browser.downloadState(false)
             if file.pathExtension == "download" {
                 do {
-                    guard try ModelFiles.hasSTLHeader(file) else {
+                    guard let ext = try ModelFiles.inferredDownloadExtension(file) else {
                         try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
                         browser.failed(L("Dit bestandstype wordt niet ondersteund."))
                         return
                     }
-                    let model = file.deletingPathExtension().appendingPathExtension("stl")
+                    let model = file.deletingPathExtension().appendingPathExtension(ext)
                     try FileManager.default.moveItem(at: file, to: model)
                     browser.finished(model)
                 } catch {

@@ -152,19 +152,28 @@ struct PrinterJob: Identifiable, Sendable {
 
     let activePlate: ActivePlate
     var parts: [Part] { activePlate.parts }
+    struct PrinterCopy: Sendable {
+        let serial: String
+        let path: String
+    }
+
     let id = UUID()
     let file: URL
+    let printerCopy: PrinterCopy?
+    private let retainedFile: ModelFile?
     let name: String
     let model: String
     let platePath: String
     let checksum: String
     let nozzleProfile: String?
-    let filamentUsage: [Double]
+    let nozzleDiameters: [Double]
+    let filamentCount: Int
+    let usedFilaments: [Int]
     let filamentTypes: [String]
-    var usedFilaments: [Int] { filamentUsage.indices.filter { filamentUsage[$0] > 0 } }
-    var canStartWithoutAMS: Bool { usedFilaments == [0] }
+    let filamentColors: [String]
+    var canStartWithoutAMS: Bool { usedFilaments.count == 1 }
 
-    init(file: URL, name: String) throws {
+    init(file: URL, name: String, retainedFile: ModelFile? = nil, printerCopy: PrinterCopy? = nil) throws {
         let archive = try Archive(url: file, accessMode: .read)
         guard let settings = archive["Metadata/project_settings.config"],
               (1...4_194_304).contains(settings.uncompressedSize) else {
@@ -193,22 +202,42 @@ struct PrinterJob: Identifiable, Sendable {
             if tail.count > 16_384 { tail.removeFirst(tail.count - 16_384) }
         }
 
-        let usage = String(decoding: tail, as: UTF8.self)
-            .split(whereSeparator: \.isNewline)
-            .first { $0.hasPrefix("; filament used [g] = ") }
-        let values = usage?.dropFirst("; filament used [g] = ".count)
-            .split(separator: ",", omittingEmptySubsequences: false) ?? []
-        let quantities = values.compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        let lines = String(decoding: tail, as: UTF8.self).split(whereSeparator: \.isNewline)
+        func usage(_ unit: String) -> [Double] {
+            let prefix = "; filament used [\(unit)] = "
+            let values = lines.last { $0.hasPrefix(prefix) }?.dropFirst(prefix.count)
+                .split(separator: ",", omittingEmptySubsequences: false) ?? []
+            guard values.count <= 64 else { return [] }
+            let quantities = values.compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            return quantities.count == values.count && quantities.allSatisfy { $0.isFinite && $0 >= 0 }
+                ? quantities : []
+        }
+        let length = usage("mm")
+        let weight = usage("g")
 
         self.file = file
+        self.printerCopy = printerCopy
+        self.retainedFile = retainedFile
         self.name = name
         self.model = model
         self.nozzleProfile = profile.printer_settings_id
+        if profile.nozzleDiameters.isEmpty, let profileName = profile.printer_settings_id,
+           let preset = GeometryMachine.all.first(where: { $0.name == profileName && $0.printer_model == model }) {
+            self.nozzleDiameters = preset.nozzle_diameter.compactMap(Double.init)
+        } else {
+            self.nozzleDiameters = profile.nozzleDiameters
+        }
         self.platePath = plate.path
         self.checksum = hash.finalize().map { String(format: "%02x", $0) }.joined()
-        self.filamentUsage = quantities.count == values.count && quantities.count <= 64 &&
-            quantities.allSatisfy { $0.isFinite && $0 >= 0 } ? quantities : []
+        // Length retains small extrusions that round to zero grams.
+        let filamentCount = max(length.count, weight.count)
+        self.filamentCount = filamentCount
+        self.usedFilaments = (0..<filamentCount).filter { index in
+            (length.indices.contains(index) && length[index] > 0) ||
+                (weight.indices.contains(index) && weight[index] > 0)
+        }
         self.filamentTypes = profile.filament_type ?? []
+        self.filamentColors = profile.filamentColors
     }
 
     static func readActivePlate(file: URL, reportedPlate: String?) throws -> ActivePlate? {
@@ -277,11 +306,18 @@ struct PrinterJob: Identifiable, Sendable {
         let model_id: String
     }
 
+    static func isSlicedPlate(_ entry: Entry) -> Bool {
+        entry.type == .file && entry.uncompressedSize > 0 &&
+            entry.path.range(of: #"^Metadata/plate_[1-9][0-9]*\.gcode$"#, options: .regularExpression) != nil
+    }
+
+    static func containsSingleSlicedPlate(at file: URL) throws -> Bool {
+        let archive = try Archive(url: file, accessMode: .read)
+        return archive.lazy.filter(isSlicedPlate).prefix(2).count == 1
+    }
+
     private static func slicedPlates(in archive: Archive) -> [Entry] {
-        archive.filter {
-            $0.type == .file && $0.uncompressedSize > 0 &&
-                $0.path.range(of: #"^Metadata/plate_[1-9][0-9]*\.gcode$"#, options: .regularExpression) != nil
-        }
+        archive.filter(isSlicedPlate)
     }
 
     private static func readPlate(archive: Archive, platePath: String) -> ActivePlate {
@@ -306,7 +342,8 @@ struct PrinterJob: Identifiable, Sendable {
             parser.shouldResolveExternalEntities = false
             parser.delegate = reader
             if parser.parse(), let parts = reader.plates[plateNumber] {
-                return validated(parts)
+                let valid = validated(parts)
+                if !valid.isEmpty { return valid }
             }
         }
         let jsonPath = platePath.replacingOccurrences(of: ".gcode", with: ".json")
@@ -359,13 +396,28 @@ struct PrinterJob: Identifiable, Sendable {
         let printer_model: String?
         let printer_settings_id: String?
         let filament_type: [String]?
-        private enum Keys: String, CodingKey { case printer_model, printer_settings_id, filament_type }
+        let filamentColors: [String]
+        let nozzleDiameters: [Double]
+        private enum Keys: String, CodingKey {
+            case printer_model, printer_settings_id, filament_type, filament_colour, filament_color, nozzle_diameter
+        }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: Keys.self)
             printer_model = try container.decodeIfPresent(String.self, forKey: .printer_model)
             printer_settings_id = try container.decodeIfPresent(String.self, forKey: .printer_settings_id)
             filament_type = try? container.decode([String].self, forKey: .filament_type)
+            filamentColors = (try? container.decode([String].self, forKey: .filament_colour))
+                ?? (try? container.decode([String].self, forKey: .filament_color)) ?? []
+            let list = (try? container.decode([Double].self, forKey: .nozzle_diameter))
+                ?? (try? container.decode([String].self, forKey: .nozzle_diameter)).flatMap { strings in
+                    let sizes = strings.compactMap { Double($0) }
+                    return sizes.count == strings.count ? sizes : nil
+                }
+            let single = (try? container.decode(Double.self, forKey: .nozzle_diameter))
+                ?? (try? container.decode(String.self, forKey: .nozzle_diameter)).flatMap(Double.init)
+            let numbers = list ?? single.map { [$0] } ?? []
+            nozzleDiameters = numbers.allSatisfy { (0.1...2).contains($0) } ? numbers : []
         }
     }
 

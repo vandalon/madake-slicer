@@ -1,0 +1,209 @@
+diff --git a/src/libslic3r/Format/bbs_3mf.cpp b/src/libslic3r/Format/bbs_3mf.cpp
+--- a/src/libslic3r/Format/bbs_3mf.cpp
++++ b/src/libslic3r/Format/bbs_3mf.cpp
+@@ -2426,6 +2426,15 @@
+             plate_data_list[it->first-1]->plate_index = it->second->plate_index-1;
+             plate_data_list[it->first-1]->plate_name = it->second->plate_name;
+             plate_data_list[it->first-1]->obj_inst_map = it->second->obj_inst_map;
++            // Keep every copy. The legacy map is keyed by object ID and retains only one.
++            for (const auto& [object_id, instance_id] : it->second->objects_and_instances) {
++                const auto path = m_index_paths.find(object_id);
++                if (path == m_index_paths.end()) continue;
++                const auto object = m_objects.find(std::make_pair(path->second, object_id));
++                if (object == m_objects.end() || object->second >= m_model->objects.size()) continue;
++                if (instance_id < 0 || size_t(instance_id) >= m_model->objects[object->second]->instances.size()) continue;
++                plate_data_list[it->first-1]->objects_and_instances.emplace_back(object->second, instance_id);
++            }
+             plate_data_list[it->first-1]->gcode_file = (m_load_restore || it->second->gcode_file.empty()) ? it->second->gcode_file : m_backup_path + "/" + it->second->gcode_file;
+             plate_data_list[it->first-1]->gcode_prediction = it->second->gcode_prediction;
+             plate_data_list[it->first-1]->gcode_weight = it->second->gcode_weight;
+@@ -4990,6 +4999,7 @@
+             return true;
+         }
+
++        m_curr_plater->objects_and_instances.emplace_back(m_curr_instance.object_id, m_curr_instance.instance_id);
+         m_curr_plater->obj_inst_map.emplace(m_curr_instance.object_id, std::make_pair(m_curr_instance.instance_id, m_curr_instance.identify_id));
+         m_curr_instance.object_id = m_curr_instance.instance_id = -1;
+         m_curr_instance.identify_id = 0;
+diff --git a/src/mobile/core/Session.cpp b/src/mobile/core/Session.cpp
+--- a/src/mobile/core/Session.cpp
++++ b/src/mobile/core/Session.cpp
+@@ -950,21 +950,17 @@
+     im.plates.clear();
+
+     auto make_plate = [&](const std::vector<int>& obj_indices,
+-                          const std::set<size_t>* instance_ids = nullptr) {
++                          const std::set<std::pair<int, int>>* instances = nullptr) {
+         auto plate = std::make_unique<Impl::Plate>();
+         plate->id = im.next_plate_id++;
+         for (int oi : obj_indices) {
+             if (oi < 0 || static_cast<size_t>(oi) >= loaded.objects.size())
+                 continue;
+             const auto* source = loaded.objects[oi];
+-            if (instance_ids && std::none_of(source->instances.begin(), source->instances.end(),
+-                [&](const auto* instance) { return instance_ids->count(instance->loaded_id) != 0; }))
+-                continue;
+-
+             auto* copy = plate->model.add_object(*source);
+-            if (instance_ids) {
++            if (instances) {
+                 for (size_t i = copy->instances.size(); i > 0; --i) {
+-                    if (instance_ids->count(source->instances[i - 1]->loaded_id) == 0)
++                    if (instances->count({oi, static_cast<int>(i - 1)}) == 0)
+                         copy->delete_instance(i - 1);
+                 }
+             }
+@@ -983,19 +979,15 @@
+         for (const PlateData* pd : plate_data_list) {
+             if (pd == nullptr) continue;
+             if (pd->objects_and_instances.empty() && !pd->obj_inst_map.empty()) {
+-                // Bambu 3MF import resolves identify_id onto ModelInstance::loaded_id.
+-                std::set<size_t> instance_ids;
+-                for (const auto& entry : pd->obj_inst_map) {
+-                    if (entry.second.second > 0)
+-                        instance_ids.insert(static_cast<size_t>(entry.second.second));
+-                }
+-                make_plate(all, &instance_ids);
+-            } else {
+-                std::set<int> unique_obj;
+-                for (const auto& pair : pd->objects_and_instances)
+-                    unique_obj.insert(pair.first);
+-                make_plate(std::vector<int>(unique_obj.begin(), unique_obj.end()));
++                release_PlateData_list(plate_data_list);
++                throw std::runtime_error("Orca could not resolve the instances on this plate.");
+             }
++            const std::set<std::pair<int, int>> instances(pd->objects_and_instances.begin(),
++                                                         pd->objects_and_instances.end());
++            std::set<int> objects;
++            for (const auto& [object, instance] : instances)
++                objects.insert(object);
++            make_plate(std::vector<int>(objects.begin(), objects.end()), &instances);
+         }
+         // If none of the plate data referenced any objects (a malformed 3mf), fall
+         // back to a single-plate open so we do not land the session plate-less.
+@@ -1400,7 +1392,6 @@
+         layout.bed = contour(bed);
+         for (const Polygon& zone : excluded)
+             layout.excluded.push_back(contour(zone));
+-        Polygons footprints;
+         layout.fits = true;
+         for (const ModelObject* object : model.objects) {
+             if (!object->printable) continue;
+@@ -1412,11 +1403,11 @@
+                 if (footprint.points.size() < 3 || bounds.min.z() < -0.02 ||
+                     bounds.max.z() > limits.printable_height.value + 0.02 ||
+                     !diff(Polygons{footprint}, Polygons{bed}).empty() ||
+-                    !intersection(Polygons{footprint}, excluded).empty() ||
+-                    !intersection(Polygons{footprint}, footprints).empty())
++                    !intersection(Polygons{footprint}, excluded).empty())
+                     layout.fits = false;
+                 layout.objects.push_back(contour(footprint));
+-                footprints.push_back(std::move(footprint));
++                // Convex outlines can overlap for valid placements such as a part
++                // inside a ring. Orca validates collisions when slicing.
+             }
+         }
+         layout.fits = layout.fits && !layout.objects.empty();
+@@ -1675,7 +1666,15 @@
+     if (!plate.exported || !plate.print.is_BBL_printer())
+         throw std::runtime_error("A sliced Bambu plate is required.");
+
++    std::set<size_t> printed_ids;
++    for (const PrintObject* object : plate.print.objects())
++        for (const PrintInstance& instance : object->instances())
++            printed_ids.insert(instance.model_instance->id().id);
+     Model model = plate.model;
++    for (ModelObject* object : model.objects)
++        for (size_t i = object->instances.size(); i > 0; --i)
++            if (printed_ids.count(object->instances[i - 1]->id().id) == 0)
++                object->delete_instance(i - 1);
+     std::set<std::pair<int, int>> instances;
+     for (size_t object = 0; object < model.objects.size(); ++object) {
+         for (size_t instance = 0; instance < model.objects[object]->instances.size(); ++instance)
+@@ -1700,7 +1699,9 @@
+     if (const auto group = plate.print.get_layered_nozzle_group_result())
+         metadata.nozzle_group_result = *group;
+
+-    auto thumbnail = render_plate_thumbnail(model, bed(), 300, 300);
++    const auto plate_bed = bed();
++    auto thumbnail = render_plate_thumbnail(model, plate_bed, 300, 300);
++    auto pick_map = render_plate_thumbnail(model, plate_bed, 512, 512, true);
+     metadata.plate_thumbnail.load_from(thumbnail);
+     DynamicPrintConfig config = plate.print.full_print_config();
+     StoreParams params;
+@@ -1709,6 +1710,8 @@
+     params.config = &config;
+     params.plate_data_list = { &metadata };
+     params.thumbnail_data = { &thumbnail };
++    params.top_thumbnail_data = { &thumbnail };
++    params.pick_thumbnail_data = { &pick_map };
+     params.strategy = SaveStrategy::Zip64 | SaveStrategy::Silence | SaveStrategy::SplitModel |
+                       SaveStrategy::WithGcode | SaveStrategy::SkipModel;
+     if (!store_bbs_3mf(params))
+diff --git a/src/mobile/core/Thumbnails.hpp b/src/mobile/core/Thumbnails.hpp
+--- a/src/mobile/core/Thumbnails.hpp
++++ b/src/mobile/core/Thumbnails.hpp
+@@ -24,6 +24,7 @@
+ Slic3r::ThumbnailData render_plate_thumbnail(const Slic3r::Model& model,
+                                              const BedInfo&       bed,
+                                              unsigned int         width,
+-                                             unsigned int         height);
++                                             unsigned int         height,
++                                             bool                 pick_map = false);
+
+ }} // namespace Slic3r::Mobile
+diff --git a/src/mobile/core/Thumbnails.cpp b/src/mobile/core/Thumbnails.cpp
+--- a/src/mobile/core/Thumbnails.cpp
++++ b/src/mobile/core/Thumbnails.cpp
+@@ -99,7 +99,8 @@
+ Slic3r::ThumbnailData render_plate_thumbnail(const Slic3r::Model& model,
+                                              const BedInfo&       bed,
+                                              unsigned int         width,
+-                                             unsigned int         height)
++                                             unsigned int         height,
++                                             bool                 pick_map)
+ {
+     Slic3r::ThumbnailData out;
+     out.set(width, height);
+@@ -131,9 +132,10 @@
+     const double origin_px_x = (double(width)  - render_w) * 0.5;
+     const double origin_px_y = (double(height) - render_h) * 0.5;
+
+-    fill_bed_backdrop(out.pixels, depth, width, height,
+-                      float(origin_px_x), float(origin_px_y),
+-                      float(origin_px_x + render_w), float(origin_px_y + render_h));
++    if (!pick_map)
++        fill_bed_backdrop(out.pixels, depth, width, height,
++                          float(origin_px_x), float(origin_px_y),
++                          float(origin_px_x + render_w), float(origin_px_y + render_h));
+
+     auto to_pixel = [&](double wx, double wy, double wz) {
+         ProjectedVertex v;
+@@ -159,10 +161,27 @@
+         for (const ModelInstance* instance : object->instances) {
+             if (instance == nullptr || ! instance->printable) continue;
+             const Transform3d trafo = instance->get_matrix();
++            // The Bambu exporter uses the instance ID as identify_id for newly sliced jobs.
++            const auto identify_id = instance->id().id;
++            if (pick_map && (identify_id == 0 || identify_id > 0xffffff)) continue;
++            const std::array<unsigned char, 4> pick_color{
++                static_cast<unsigned char>(identify_id),
++                static_cast<unsigned char>(identify_id >> 8),
++                static_cast<unsigned char>(identify_id >> 16),
++                255,
++            };
+             for (const stl_triangle_vertex_indices& face : raw.its.indices) {
+                 const Vec3d a = trafo * raw.its.vertices[face(0)].cast<double>();
+                 const Vec3d b = trafo * raw.its.vertices[face(1)].cast<double>();
+                 const Vec3d c = trafo * raw.its.vertices[face(2)].cast<double>();
++                if (pick_map) {
++                    rasterize(out.pixels, depth, width, height,
++                              to_pixel(a.x(), a.y(), a.z()),
++                              to_pixel(b.x(), b.y(), b.z()),
++                              to_pixel(c.x(), c.y(), c.z()),
++                              pick_color);
++                    continue;
++                }
+                 const Vec3d ab = b - a;
+                 const Vec3d ac = c - a;
+                 Vec3d       n  = ab.cross(ac);

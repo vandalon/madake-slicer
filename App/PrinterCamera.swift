@@ -93,14 +93,15 @@ struct BambuJPEGCamera {
                 if case .failed(let error) = state { continuation.finish(throwing: error) }
             }
             connection.start(queue: queue)
-            let startup = Task {
-                try? await Task.sleep(for: .seconds(15))
-                guard !Task.isCancelled else { return }
+            let timeout = DispatchSource.makeTimerSource(queue: queue)
+            timeout.setEventHandler {
                 continuation.finish(throwing: CameraError.timeout)
                 connection.cancel()
             }
+            timeout.schedule(deadline: .now() + .seconds(15))
+            timeout.activate()
             let task = Task {
-                defer { startup.cancel(); connection.cancel() }
+                defer { timeout.cancel(); connection.cancel() }
                 do {
                     try await send(authentication, on: connection)
                     while !Task.isCancelled {
@@ -111,7 +112,7 @@ struct BambuJPEGCamera {
                         guard jpeg.starts(with: [0xff, 0xd8]), jpeg.suffix(2).elementsEqual([0xff, 0xd9]) else {
                             throw CameraError.invalidFrame
                         }
-                        startup.cancel()
+                        timeout.schedule(deadline: .now() + .seconds(15))
                         continuation.yield(jpeg)
                         if snapshotOnly { break }
                     }
@@ -121,7 +122,7 @@ struct BambuJPEGCamera {
                 }
             }
             continuation.onTermination = { _ in
-                startup.cancel()
+                timeout.cancel()
                 task.cancel()
                 connection.cancel()
             }
@@ -304,12 +305,18 @@ struct PrinterCameraView: View {
         }
 
         let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(15)
+        var deadline = clock.now + .seconds(15)
+        var previousTime = playback.currentTime()
         while true {
             try Task.checkCancellation()
             if item.status == .failed { throw CameraError.invalidFrame }
-            if item.status == .readyToPlay { hasVideo = true }
-            if !hasVideo, clock.now >= deadline { throw CameraError.timeout }
+            let time = playback.currentTime()
+            if item.status == .readyToPlay, time.isNumeric, time != previousTime {
+                previousTime = time
+                hasVideo = true
+                deadline = clock.now + .seconds(15)
+            }
+            if clock.now >= deadline { throw CameraError.timeout }
             try await Task.sleep(for: .milliseconds(250))
         }
     }

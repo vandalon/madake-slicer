@@ -1,6 +1,6 @@
 # Madake Slicer
 
-Madake Slicer is a SwiftUI app for iPhone running iOS 17 or later. Open `PrintLAN.xcodeproj` in Xcode and select an iPhone and your development team to build and sign the app.
+Madake Slicer runs on iPhone and iPad with iOS 17 or iPadOS 17 or later. Open `PrintLAN.xcodeproj` in Xcode and select a device and your development team to build and sign the app. In wider windows, the Printer tab shows the camera and controls side by side, and the 3D build-plate preview can grow taller.
 
 The **Projects** tab links to MakerWorld, Printables, Thingiverse, Thangs, and Cults3D below the import button. The sites open in Madake's browser. Supported downloads can open directly in Madake. Tap the Safari icon to open the current page in your default browser.
 

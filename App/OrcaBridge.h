@@ -53,8 +53,9 @@ typedef NS_ENUM(NSInteger, OrcaPlacementMode) {
                 data:(NSURL *)data
               output:(NSURL *)output
              package:(nullable NSURL *)package
+            warnings:(NSArray<NSString *> * _Nullable * _Nullable)warnings
                error:(NSError **)error
-    NS_SWIFT_NAME(slice(project:plateIndex:geometryProfile:placement:excludedObjects:filamentPresets:resources:data:output:package:));
+    NS_SWIFT_NAME(slice(project:plateIndex:geometryProfile:placement:excludedObjects:filamentPresets:resources:data:output:package:warnings:));
 
 @end
 

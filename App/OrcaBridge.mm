@@ -43,14 +43,34 @@ static Session::PlacementMode nativePlacement(OrcaPlacementMode mode) {
     return Session::PlacementMode::Original;
 }
 
-static void excludeObjects(Session& session, const std::vector<Slic3r::Mobile::ObjectInfo>& objects,
+struct PrintPart {
+    unsigned long id;
+    std::size_t instance;
+    std::string name;
+};
+
+static std::vector<PrintPart> printParts(const Session& session) {
+    std::vector<PrintPart> parts;
+    for (const auto& object : session.objects()) {
+        const auto count = session.object_instance_count(object.id);
+        for (std::size_t index = 0; index < count; ++index) {
+            std::string name = object.name;
+            if (count > 1) name += " (" + std::to_string(index + 1) + ")";
+            parts.push_back({object.id, index, std::move(name)});
+        }
+    }
+    return parts;
+}
+
+static void excludeObjects(Session& session, const std::vector<PrintPart>& parts,
                            NSArray<NSNumber *> *excludedObjects) {
     if (excludedObjects.count == 0) return;
-    if (excludedObjects.count >= objects.size())
+    if (excludedObjects.count >= parts.size())
         throw std::runtime_error("Laat minstens één onderdeel op de bouwplaat staan.");
-    for (NSNumber *number in excludedObjects) {
+    // Removing later copies first keeps the original indices of earlier copies intact.
+    for (NSNumber *number in [excludedObjects reverseObjectEnumerator]) {
         const auto index = number.unsignedIntegerValue;
-        if (index >= objects.size() || !session.remove_object(objects[index].id))
+        if (index >= parts.size() || !session.remove_object_instance(parts[index].id, parts[index].instance))
             throw std::runtime_error("Orca kan een weggelaten onderdeel niet vinden.");
     }
 }
@@ -120,12 +140,12 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
             set_directories(resources.fileSystemRepresentation, data.fileSystemRepresentation);
             Session session;
             openPlate(session, project, plateIndex, geometryProfile);
-            const auto importedObjects = session.objects();
-            NSMutableArray<NSString *> *partNames = [NSMutableArray arrayWithCapacity:importedObjects.size()];
-            for (const auto& object : importedObjects) {
-                [partNames addObject:[NSString stringWithUTF8String:object.name.c_str()] ?: @""];
+            const auto parts = printParts(session);
+            NSMutableArray<NSString *> *partNames = [NSMutableArray arrayWithCapacity:parts.size()];
+            for (const auto& part : parts) {
+                [partNames addObject:[NSString stringWithUTF8String:part.name.c_str()] ?: @""];
             }
-            excludeObjects(session, importedObjects, excludedObjects);
+            excludeObjects(session, parts, excludedObjects);
             const auto mode = geometryProfile && placement == OrcaPlacementModeOriginal
                 ? Session::PlacementMode::FitOnBed : nativePlacement(placement);
             const auto layout = session.place_current_plate(mode);
@@ -196,6 +216,7 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
                 data:(NSURL *)data
               output:(NSURL *)output
              package:(NSURL *)package
+            warnings:(NSArray<NSString *> **)warnings
                error:(NSError **)error {
     NSString *message = @"Deze build bevat de Orca-engine nog niet.";
 #if PRINTLAN_ORCA
@@ -205,7 +226,7 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
             set_directories(resources.fileSystemRepresentation, data.fileSystemRepresentation);
             Session session;
             openPlate(session, project, plateIndex, geometryProfile);
-            excludeObjects(session, session.objects(), excludedObjects);
+            if (excludedObjects.count > 0) excludeObjects(session, printParts(session), excludedObjects);
             for (NSNumber *slot in filamentPresets) {
                 if (!session.select_filament(slot.unsignedIntegerValue, filamentPresets[slot].UTF8String))
                     throw std::runtime_error("Orca kon het gekozen filamentprofiel niet laden.");
@@ -223,6 +244,14 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
                 }
             });
             if (result.outcome == SliceOutcome::Finished) {
+                if (warnings) {
+                    NSMutableOrderedSet<NSString *> *messages = [NSMutableOrderedSet orderedSet];
+                    for (const auto& warning : result.warnings) {
+                        NSString *text = [NSString stringWithUTF8String:warning.text.c_str()];
+                        if (text.length > 0) [messages addObject:text];
+                    }
+                    *warnings = messages.array;
+                }
                 const auto gcode = session.export_gcode(output.fileSystemRepresentation);
                 if (package) session.export_bambu_package(package.fileSystemRepresentation, gcode);
                 return YES;

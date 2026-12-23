@@ -1,0 +1,40 @@
+diff --git a/src/mobile/core/Session.cpp b/src/mobile/core/Session.cpp
+--- a/src/mobile/core/Session.cpp
++++ b/src/mobile/core/Session.cpp
+@@ -1054,6 +1054,24 @@ std::vector<ObjectInfo> Session::objects() const
+     return out;
+ }
+
++std::size_t Session::object_instance_count(unsigned long id) const
++{
++    const ModelObject* object = m_impl->find_object(id);
++    return object == nullptr ? 0 : object->instances.size();
++}
++
++bool Session::remove_object_instance(unsigned long id, std::size_t index)
++{
++    ModelObject* object = m_impl->find_object(id);
++    if (object == nullptr || index >= object->instances.size())
++        return false;
++    if (object->instances.size() == 1)
++        return remove_object(id);
++    object->delete_instance(index);
++    m_impl->current().sliced = false;
++    return true;
++}
++
+ bool Session::remove_object(unsigned long id)
+ {
+     Impl& im = *m_impl;
+diff --git a/src/mobile/core/Session.hpp b/src/mobile/core/Session.hpp
+--- a/src/mobile/core/Session.hpp
++++ b/src/mobile/core/Session.hpp
+@@ -317,6 +317,8 @@ public:
+     std::vector<PlateInfo>   open_project(const std::string& path);
+     std::vector<ObjectInfo>  import(const std::string& path);
+     std::vector<ObjectInfo>  objects() const;
++    std::size_t              object_instance_count(unsigned long id) const;
++    bool                     remove_object_instance(unsigned long id, std::size_t index);
+     bool                     remove_object(unsigned long id);
+     bool                     set_transform(unsigned long id, const Vec3& position, const Vec3& rotation, const Vec3& scale);
+     // Object manipulation shortcuts. Return the new / mutated object info.

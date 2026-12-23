@@ -467,3 +467,16 @@
 "Geen opgeslagen printbestanden gevonden." = "No saved print files found.";
 "Dit printbestand kon niet worden geopend." = "This print file could not be opened.";
 "De opgeslagen prints konden niet worden opgehaald." = "Could not load saved prints.";
+"De gemonteerde nozzlemaat komt niet overeen met dit printpakket." = "The installed nozzle size does not match this print package.";
+"Controleer de gemonteerde nozzlemaat voordat je start." = "Check the installed nozzle size before starting.";
+"De gemonteerde nozzlemaat komt overeen met dit printpakket" = "The installed nozzle size matches this print package";
+
+"Het materiaal van elke bezette spoel moet bekend zijn voordat je kunt drogen." = "Set the material for every occupied slot before starting drying.";
+"Log in en download het model in je browser. Pak een ZIP-bestand uit in Bestanden en deel het model met Madake." = "Sign in and download the model in your browser. If it’s a ZIP, unzip it in Files. Then share the model with Madake.";
+"De spoel is gewijzigd. Open de spoelinstellingen opnieuw." = "The spool has changed. Reopen spool settings.";
+"De printer heeft het opslaan niet bevestigd." = "The printer did not confirm the save.";
+"De printer heeft de spoelinstellingen geweigerd." = "The printer rejected the spool settings.";
+"Ongeldige bestandsnaam voor upload." = "Invalid upload filename.";
+"Opgeslagen op deze printer" = "Saved on this printer";
+"Gebruik opgeslagen print" = "Use saved print";
+"Upload een nieuwe kopie" = "Upload a new copy";

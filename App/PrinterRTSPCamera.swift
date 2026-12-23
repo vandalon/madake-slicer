@@ -56,23 +56,27 @@ enum BambuRTSPCamera {
         -> AsyncThrowingStream<H264Picture, Error> {
         return AsyncThrowingStream(bufferingPolicy: .bufferingNewest(3)) { continuation in
             connection.start(queue: queue)
-            let startup = Task {
-                try? await Task.sleep(for: .seconds(15))
-                guard !Task.isCancelled else { return }
+            let timeout = DispatchSource.makeTimerSource(queue: queue)
+            timeout.setEventHandler {
                 continuation.finish(throwing: CameraError.timeout)
                 connection.cancel()
             }
+            timeout.schedule(deadline: .now() + .seconds(15))
+            timeout.activate()
             let task = Task {
-                defer { startup.cancel(); connection.cancel() }
+                defer { timeout.cancel(); connection.cancel() }
                 do {
                     var session = RTSPSession(connection: connection, target: target, username: username, password: password)
                     var video = try await session.start()
                     var keepAlive = Date().addingTimeInterval(20)
+                    var hasKeyFrame = false
                     while !Task.isCancelled {
                         let event = try await session.reader.next()
-                        if case let .packet(channel, packet) = event, channel == 0,
-                           let picture = video.ingest(packet), !snapshotOnly || picture.isKeyFrame {
-                            if picture.isKeyFrame { startup.cancel() }
+                        if case let .packet(channel, packet) = event, channel == session.videoChannel,
+                           let picture = video.ingest(packet) {
+                            hasKeyFrame = hasKeyFrame || picture.isKeyFrame
+                            guard hasKeyFrame else { continue }
+                            timeout.schedule(deadline: .now() + .seconds(15))
                             continuation.yield(picture)
                             if snapshotOnly { break }
                         }
@@ -87,7 +91,7 @@ enum BambuRTSPCamera {
                 }
             }
             continuation.onTermination = { _ in
-                startup.cancel()
+                timeout.cancel()
                 task.cancel()
                 connection.cancel()
             }
@@ -110,6 +114,7 @@ private enum RTSPError: LocalizedError {
 
 private struct RTSPSession {
     var reader: RTSPReader
+    private(set) var videoChannel: UInt8 = 0
     private let username: String?
     private let password: String
     private let target: String
@@ -143,6 +148,13 @@ private struct RTSPSession {
         trackParts.percentEncodedQuery = controlParts.percentEncodedQuery
         guard let track = trackParts.url?.absoluteString else { throw RTSPError.response }
         let setup = try await request("SETUP", url: track, extras: ["Transport: RTP/AVP/TCP;unicast;interleaved=0-1"])
+        if let channels = setup.headers["transport"]?.split(separator: ";").first(where: {
+            $0.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("interleaved=")
+        }) {
+            guard let first = channels.split(separator: "=", maxSplits: 1).last?.split(separator: "-").first,
+                  let channel = UInt8(first) else { throw RTSPError.response }
+            videoChannel = channel
+        }
         guard let id = setup.headers["session"]?.split(separator: ";").first,
               id.range(of: #"^[a-zA-Z0-9._-]+$"#, options: .regularExpression) != nil
         else { throw RTSPError.response }
