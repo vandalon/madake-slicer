@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   iphone:
-    runs-on: ${{ inputs.use_xcode_27 && 'xcode-27' || 'macos-26' }}
+    runs-on: ${{ inputs.use_xcode_27 && 'xcode-27' || 'macos-26-intel' }}
     timeout-minutes: 180
     env:
       DEVELOPER_DIR: ${{ inputs.use_xcode_27 && '/Applications/Xcode_27.2.app/Contents/Developer' || '/Applications/Xcode_26.6.app/Contents/Developer' }}

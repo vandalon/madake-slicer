@@ -2,7 +2,7 @@
 
 ## GitHub Actions
 
-The **Build Madake for iPhone** workflow uses GitHub's standard macOS 26 arm64 runner with Xcode 26.6. For a manual run, select **Use the Xcode 27 runner** to build with Xcode 27.2. The Orca cache is keyed to the selected Xcode build. Each run builds the pinned Orca and transfer libraries and keeps the unsigned IPA, matching source archive, and checksums as a single artifact for three days. The app links to that workflow run. For a public release, use a durable release page as the source URL and attach the matching archive there. [GitHub Actions storage limits](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
+The **Build Madake for iPhone** workflow uses GitHub's standard macOS 26 Intel runner with Xcode 26.6. The app and native libraries target iPhone arm64 devices. For a manual run, select **Use the Xcode 27 runner** to build with Xcode 27.2. The Orca cache is keyed to the runner architecture and Xcode build. Each run builds the pinned Orca and transfer libraries and keeps the unsigned IPA, matching source archive, and checksums as a single artifact for three days. The app links to that workflow run. For a public release, use a durable release page as the source URL and attach the matching archive there. [GitHub Actions storage limits](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
 
 ## Build and source
 
