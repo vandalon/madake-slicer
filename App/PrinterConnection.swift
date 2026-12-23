@@ -2325,16 +2325,32 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
             refresh()
             return
         }
-        let hasAssignments = !assignments.isEmpty
-        let useAMS = assignments.values.contains { !PrinterAMSSlot.isExternalID($0) }
-        guard hasAssignments ? canStartWithAssignments(job, assignments: assignments) : job.canStartWithoutAMS else {
-            message = L("Controleer de filamenttoewijzing voordat je start.")
-            return
+        let resolved: [Int: Int]
+        if assignments.isEmpty {
+            guard job.canStartWithoutAMS, let filament = job.usedFilaments.first else {
+                message = L("Controleer de filamenttoewijzing voordat je start.")
+                return
+            }
+            guard let external = defaultExternalSpool(for: job, filament: filament) else {
+                message = L("Het printpakket geeft niet aan welke externe spoel bij de nozzle hoort. Slice de bouwplaat opnieuw.")
+                return
+            }
+            if let spool = status?.externalSpools.first(where: { $0.id == external }), !spool.material.isEmpty,
+               job.filamentTypes.indices.contains(filament),
+               spool.material.caseInsensitiveCompare(job.filamentTypes[filament]) != .orderedSame {
+                message = L("Stel voor de externe spoel hetzelfde materiaal in als in het printpakket.")
+                return
+            }
+            resolved = [filament: external]
+        } else {
+            guard canStartWithAssignments(job, assignments: assignments) else {
+                message = L("Controleer de filamenttoewijzing voordat je start.")
+                return
+            }
+            resolved = assignments
         }
-        // Preserve the project's filament index for a single external spool. The
-        // fallback tray is encoded as -1 / 255:255; the 3MF retains its nozzle routing.
-        let needsMapping = hasAssignments || job.usedFilaments != [0]
-        let mapping = needsMapping ? (0..<job.filamentCount).map { assignments[$0] ?? -1 } : nil
+        let useAMS = resolved.values.contains { !PrinterAMSSlot.isExternalID($0) }
+        let mapping = (0..<job.filamentCount).map { resolved[$0] ?? -1 }
         let suffix = configuredModel.dropFirst("Bambu Lab ".count)
         let usesSDURL = suffix.hasPrefix("A1") || suffix.hasPrefix("P1")
         let usesIntegerFlags = suffix.hasPrefix("H2") || suffix == "X2D"
@@ -2370,14 +2386,16 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         startingJobID = nil
     }
 
+    private func defaultExternalSpool(for job: PrinterJob, filament: Int) -> Int? {
+        if Self.supportsTwoTools(job.model) {
+            return job.externalSpoolID(for: filament)
+        }
+        return job.canStartWithoutAMS ? PrinterAMSSlot.externalMain : nil
+    }
+
     func printSources(for job: PrinterJob, filament: Int) -> [PrinterAMSSlot] {
         guard let status else { return [] }
-        let externalID: Int?
-        if Self.supportsTwoTools(job.model), status.usesNewFilamentProtocol {
-            externalID = job.externalSpoolID(for: filament)
-        } else {
-            externalID = job.canStartWithoutAMS && !Self.supportsTwoTools(job.model) ? PrinterAMSSlot.externalMain : nil
-        }
+        let externalID = defaultExternalSpool(for: job, filament: filament)
         let external = status.externalSpools.filter { $0.id == externalID }
         return external + status.amsSlots
     }

@@ -172,16 +172,23 @@ struct PrinterJob: Identifiable, Sendable {
     let filamentTypes: [String]
     let filamentColors: [String]
     private let filamentNozzleMap: [Int]
+    private let physicalExtruderMap: [Int]
     var canStartWithoutAMS: Bool { usedFilaments.count == 1 }
 
     func externalSpoolID(for filament: Int) -> Int? {
-        guard usedFilaments.contains(filament),
-              usedFilaments.allSatisfy({ filamentNozzleMap.indices.contains($0) && [1, 2].contains(filamentNozzleMap[$0]) })
-        else { return nil }
-        let nozzle = filamentNozzleMap[filament]
-        guard usedFilaments.filter({ filamentNozzleMap[$0] == nozzle }).count == 1 else { return nil }
-        // Bambu's filament map uses 1 for left and 2 for right.
-        return nozzle == 1 ? PrinterAMSSlot.externalAuxiliary : PrinterAMSSlot.externalMain
+        // Slice metadata names the logical nozzle. The G-code maps it to the
+        // physical extruder, where 0 is main/right and 1 is deputy/left.
+        let routes = usedFilaments.compactMap { index -> (filament: Int, extruder: Int)? in
+            guard filamentNozzleMap.indices.contains(index), filamentNozzleMap[index] > 0 else { return nil }
+            let nozzle = filamentNozzleMap[index] - 1
+            guard physicalExtruderMap.indices.contains(nozzle) else { return nil }
+            let extruder = physicalExtruderMap[nozzle]
+            return [0, 1].contains(extruder) ? (index, extruder) : nil
+        }
+        guard routes.count == usedFilaments.count,
+              let extruder = routes.first(where: { $0.filament == filament })?.extruder,
+              routes.filter({ $0.extruder == extruder }).count == 1 else { return nil }
+        return extruder == 0 ? PrinterAMSSlot.externalMain : PrinterAMSSlot.externalAuxiliary
     }
 
     init(file: URL, name: String, retainedFile: ModelFile? = nil, printerCopy: PrinterCopy? = nil) throws {
@@ -208,12 +215,23 @@ struct PrinterJob: Identifiable, Sendable {
         filamentNozzleMap = plateMetadata.filamentMap ?? profile.filamentMap
 
         var hash = Insecure.MD5()
+        var header = Data()
         var tail = Data()
         _ = try archive.extract(plate) { chunk in
             hash.update(data: chunk)
+            let remainingHeaderBytes = 512 * 1024 - header.count
+            if remainingHeaderBytes > 0 { header.append(chunk.prefix(remainingHeaderBytes)) }
             tail.append(chunk)
             if tail.count > 16_384 { tail.removeFirst(tail.count - 16_384) }
         }
+
+        let configLines = String(decoding: header, as: UTF8.self).split(whereSeparator: \.isNewline)
+        let mapPrefix = "; physical_extruder_map = "
+        let fields = configLines.prefix { !$0.contains("CONFIG_BLOCK_END") }
+            .first { $0.hasPrefix(mapPrefix) }?.dropFirst(mapPrefix.count)
+            .split(separator: ",", omittingEmptySubsequences: false) ?? []
+        let extruders = fields.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        physicalExtruderMap = extruders.count == fields.count ? extruders : []
 
         let lines = String(decoding: tail, as: UTF8.self).split(whereSeparator: \.isNewline)
         func usage(_ unit: String) -> [Double] {
