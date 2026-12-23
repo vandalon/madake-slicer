@@ -167,8 +167,8 @@ struct PrinterView: View {
                                     .background(PrintLANTheme.surface, in: RoundedRectangle(cornerRadius: 16))
                                     .id(job.id)
                                 }
-                                dashboard(status)
                                 connectionMessage
+                                dashboard(status)
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
