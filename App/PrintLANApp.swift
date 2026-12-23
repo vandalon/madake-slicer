@@ -173,11 +173,11 @@ private struct ImportView: View {
                     }
                     printOptionsSection
                     filamentSection(types: importedJob.filamentTypes, colors: importedJob.filamentColors,
-                                    indices: importedJob.usedFilaments)
+                                    indices: importedJob.usedFilaments, job: importedJob)
                     Section {
                         Button(L("Naar printer"), systemImage: "printer") { sendToPrinter(importedJob) }
                             .buttonStyle(PrintLANPrimaryButton())
-                            .disabled(busy)
+                            .disabled(!canSendToPrinter)
                     }
                 } else if let project {
                     Section {
@@ -199,7 +199,7 @@ private struct ImportView: View {
                         projectFilamentSection(project)
                     }
                     if let job = generated?.job {
-                        filamentSection(types: job.filamentTypes, colors: job.filamentColors, indices: job.usedFilaments)
+                        filamentSection(types: job.filamentTypes, colors: job.filamentColors, indices: job.usedFilaments, job: job)
                     } else if let geometryProfile {
                         filamentSection(types: [geometryProfile.material.type], indices: [0])
                     } else if !project.requiresGeometryProfile {
@@ -219,7 +219,7 @@ private struct ImportView: View {
                             if let job = generated.job {
                                 Button(L("Naar printer"), systemImage: "printer") { sendToPrinter(job) }
                                     .buttonStyle(PrintLANPrimaryButton())
-                                    .disabled(busy)
+                                    .disabled(!canSendToPrinter)
                                 ShareLink(item: job.file) { Label(L("Exporteer printpakket"), systemImage: "square.and.arrow.up") }
                             }
                             ShareLink(item: generated.gcode.url) {
@@ -396,29 +396,37 @@ private struct ImportView: View {
         }
     }
 
-    private func filamentSection(types: [String], colors: [String] = [], indices: [Int]) -> some View {
-        let slots = connection.status?.amsSlots ?? []
-        let matchingSlots = slots.map { "\($0.id):\($0.material):\($0.color ?? "")" }
+    private func filamentSection(types: [String], colors: [String] = [], indices: [Int], job: PrinterJob? = nil) -> some View {
+        let amsSlots = connection.status?.amsSlots ?? []
+        let sources = Dictionary(uniqueKeysWithValues: indices.map { index in
+            (index, job.map { connection.printSources(for: $0, filament: index) } ?? amsSlots)
+        })
+        let matchingSlots = amsSlots.map { "\($0.id):\($0.material):\($0.color ?? "")" }
         let requestedMaterials = indices.map { "\($0):\(types.indices.contains($0) ? types[$0] : "")" }
         return Section(L("Filament en AMS")) {
             if indices.isEmpty {
                 Text(L("Geen filamentprofielen gevonden.")).foregroundStyle(.secondary)
             } else {
                 let allowsExternal = indices.count == 1
-                if !slots.isEmpty || allowsExternal {
+                let hasSources = sources.values.contains { !$0.isEmpty }
+                if hasSources || allowsExternal {
                     ForEach(indices, id: \.self) { index in
                         let material = types.indices.contains(index) ? types[index] : ""
-                        AMSAssignmentPicker(index: index, material: material, slots: slots, assignments: $assignments,
-                                            allowsExternal: allowsExternal)
+                        AMSAssignmentPicker(index: index, material: material, slots: sources[index] ?? [],
+                                            assignments: $assignments, allowsExternal: allowsExternal)
                     }
                 }
-                if slots.isEmpty {
-                    Text(L("Verbind je printer met AMS om slots te kiezen.")).foregroundStyle(.secondary)
+                if !hasSources && !allowsExternal {
+                    Text(L("Verbind je printer om spoelen te kiezen.")).foregroundStyle(.secondary)
+                }
+                if job == nil && indices.count > 1 {
+                    Text(L("Slice de bouwplaat om de beschikbare externe spoelen te zien."))
+                        .foregroundStyle(.secondary)
                 }
             }
         }
         .onChange(of: [matchingSlots, requestedMaterials, colors], initial: true) {
-            AMSAssignmentPicker.suggest(types: types, colors: colors, indices: indices, slots: slots,
+            AMSAssignmentPicker.suggest(types: types, colors: colors, indices: indices, slots: amsSlots,
                                         assignments: &assignments)
         }
         .disabled(busy)
@@ -722,11 +730,19 @@ private struct ImportView: View {
         selectGeometryMachine(nil)
     }
 
+    private var canSendToPrinter: Bool {
+        !busy && connection.uploadingJobID == nil && connection.startingJobID == nil
+    }
+
     private func sendToPrinter(_ job: PrinterJob) {
+        guard canSendToPrinter else { return }
         var choices = assignments
         AMSAssignmentPicker.suggest(types: job.filamentTypes, colors: job.filamentColors, indices: job.usedFilaments,
                                     slots: connection.status?.amsSlots ?? [], assignments: &choices)
         prepareJob(job, printOptions, choices.filter { job.usedFilaments.contains($0.key) })
+        if connection.phase == .connected, pairedModel == job.model, connection.uploadedJobID != job.id {
+            connection.upload(job, configuredModel: pairedModel)
+        }
     }
 
     private func place(_ mode: ProjectPlacement) {

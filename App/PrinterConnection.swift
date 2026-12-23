@@ -286,7 +286,9 @@ struct PrinterAMSSlot: Identifiable {
 
     static let externalMain = 255
     static let externalAuxiliary = 254
-    var isExternal: Bool { id == Self.externalMain || id == Self.externalAuxiliary }
+    var isExternal: Bool { Self.isExternalID(id) }
+
+    static func isExternalID(_ id: Int) -> Bool { id == externalMain || id == externalAuxiliary }
 
     var filamentChangeTemperature: Int {
         guard let low, let high, (130...350).contains(low), (low...350).contains(high) else { return -1 }
@@ -1142,11 +1144,10 @@ struct PrinterReport: Decodable {
         let entries: [(Int, PrinterAMSReport.Unit.Tray)]
         if let virtualTrays {
             entries = virtualTrays.compactMap { tray in
-                switch tray.id?.value {
-                case Double(Slot.externalMain): return (Slot.externalMain, tray)
-                case Double(Slot.externalAuxiliary): return (Slot.externalAuxiliary, tray)
-                default: return nil
-                }
+                guard let reading = tray.id?.value, let raw = Int(exactly: reading),
+                      (0...0xffff).contains(raw) else { return nil }
+                let id = raw > 0xff && raw & 0xff == 0 ? raw >> 8 : raw
+                return Slot.isExternalID(id) ? (id, tray) : nil
             }
         } else if let externalTray {
             entries = [(Slot.externalMain, externalTray)]
@@ -2324,14 +2325,15 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
             refresh()
             return
         }
-        let useAMS = !assignments.isEmpty
-        guard useAMS ? canStartWithAMS(job, assignments: assignments) : job.canStartWithoutAMS else {
+        let hasAssignments = !assignments.isEmpty
+        let useAMS = assignments.values.contains { !PrinterAMSSlot.isExternalID($0) }
+        guard hasAssignments ? canStartWithAssignments(job, assignments: assignments) : job.canStartWithoutAMS else {
             message = L("Controleer de filamenttoewijzing voordat je start.")
             return
         }
         // Preserve the project's filament index for a single external spool. The
         // fallback tray is encoded as -1 / 255:255; the 3MF retains its nozzle routing.
-        let needsMapping = useAMS || job.usedFilaments != [0]
+        let needsMapping = hasAssignments || job.usedFilaments != [0]
         let mapping = needsMapping ? (0..<job.filamentCount).map { assignments[$0] ?? -1 } : nil
         let suffix = configuredModel.dropFirst("Bambu Lab ".count)
         let usesSDURL = suffix.hasPrefix("A1") || suffix.hasPrefix("P1")
@@ -2368,12 +2370,25 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         startingJobID = nil
     }
 
-    func canStartWithAMS(_ job: PrinterJob, assignments: [Int: Int]) -> Bool {
-        guard let status, !job.usedFilaments.isEmpty,
-              Set(assignments.keys) == Set(job.usedFilaments) else { return false }
+    func printSources(for job: PrinterJob, filament: Int) -> [PrinterAMSSlot] {
+        guard let status else { return [] }
+        let externalID: Int?
+        if Self.supportsTwoTools(job.model), status.usesNewFilamentProtocol {
+            externalID = job.externalSpoolID(for: filament)
+        } else {
+            externalID = job.canStartWithoutAMS && !Self.supportsTwoTools(job.model) ? PrinterAMSSlot.externalMain : nil
+        }
+        let external = status.externalSpools.filter { $0.id == externalID }
+        return external + status.amsSlots
+    }
+
+    func canStartWithAssignments(_ job: PrinterJob, assignments: [Int: Int]) -> Bool {
+        guard !job.usedFilaments.isEmpty, Set(assignments.keys) == Set(job.usedFilaments) else { return false }
         return job.usedFilaments.allSatisfy { index in
             guard job.filamentTypes.indices.contains(index),
-                  let slot = status.amsSlots.first(where: { $0.id == assignments[index] }) else { return false }
+                  let slot = printSources(for: job, filament: index).first(where: { $0.id == assignments[index] }) else {
+                return false
+            }
             return slot.material.caseInsensitiveCompare(job.filamentTypes[index]) == .orderedSame
         }
     }
@@ -2417,9 +2432,10 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
             try values.encode(bedType, forKey: .bedType)
             try values.encode(useAMS, forKey: .useAMS)
             try values.encode(options.timelapse, forKey: .timelapse)
-            try values.encodeIfPresent(mapping, forKey: .mapping)
+            try values.encodeIfPresent(mapping?.map { PrinterAMSSlot.isExternalID($0) ? -1 : $0 }, forKey: .mapping)
             try values.encodeIfPresent(mapping?.map {
                 if $0 < 0 { return Tray(ams_id: 255, slot_id: 255) }
+                if PrinterAMSSlot.isExternalID($0) { return Tray(ams_id: $0, slot_id: 0) }
                 if $0 >= 128 { return Tray(ams_id: $0, slot_id: 0) }
                 return Tray(ams_id: $0 / 4, slot_id: $0 % 4)
             }, forKey: .mapping2)

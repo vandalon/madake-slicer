@@ -480,3 +480,7 @@
 "Opgeslagen op deze printer" = "Saved on this printer";
 "Gebruik opgeslagen print" = "Use saved print";
 "Upload een nieuwe kopie" = "Upload a new copy";
+"Verbind je printer om spoelen te kiezen." = "Connect your printer to choose spools.";
+"Slice de bouwplaat om de beschikbare externe spoelen te zien." = "Slice the plate to see which external spools are available.";
+"Geen geschikte spoel met dit materiaal." = "No compatible spool has this material.";
+"Een externe spoel is beschikbaar als het pakket één filament aan die nozzle toewijst." = "An external spool is available when the package assigns one filament to that nozzle.";

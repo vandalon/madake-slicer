@@ -1144,7 +1144,7 @@ struct PrinterView: View {
     @ViewBuilder
     private func startControls(_ job: PrinterJob, restriction: String?) -> some View {
         let hasAMS = connection.status?.hasAMS == true
-        if let status = connection.status, status.hasAMS {
+        if hasAMS && job.canStartWithoutAMS {
             Toggle(L("Gebruik AMS"), isOn: Binding(
                 get: { useAMS },
                 set: { enabled in
@@ -1152,38 +1152,48 @@ struct PrinterView: View {
                     if enabled {
                         assignments = assignments.filter { $0.value >= 0 }
                         AMSAssignmentPicker.suggest(types: job.filamentTypes, colors: job.filamentColors,
-                                                    indices: job.usedFilaments,
-                                                    slots: status.amsSlots, assignments: &assignments)
+                                                    indices: job.usedFilaments, slots: connection.status?.amsSlots ?? [],
+                                                    assignments: &assignments)
                     }
                 }
             ))
-            if useAMS {
-                ForEach(job.usedFilaments, id: \.self) { index in
-                    let material = job.filamentTypes.indices.contains(index) ? job.filamentTypes[index] : ""
-                    AMSAssignmentPicker(index: index, material: material,
-                                        slots: status.amsSlots, assignments: $assignments,
-                        allowsExternal: job.canStartWithoutAMS,
-                                        onExternal: { assignments = [index: AMSAssignmentPicker.externalSpool]; useAMS = false })
-                }
-                Button(L("Start met AMS"), systemImage: "play") {
-                    connection.start(job, configuredModel: model, assignments: assignments,
-                                     options: printOptions ?? printDefaults, nozzleConfirmed: nozzleConfirmed)
-                }
-                    .buttonStyle(PrintLANPrimaryButton())
-                    .disabled(restriction != nil || !connection.canStartWithAMS(job, assignments: assignments))
-            }
         }
-        if (!useAMS || !hasAMS) && job.canStartWithoutAMS {
+
+        if job.canStartWithoutAMS && (!useAMS || !hasAMS) {
             Button(L("Start vanaf externe spoel"), systemImage: "play") {
                 connection.start(job, configuredModel: model, assignments: [:],
                                  options: printOptions ?? printDefaults, nozzleConfirmed: nozzleConfirmed)
             }
-                .buttonStyle(PrintLANPrimaryButton())
-                .disabled(restriction != nil)
+            .buttonStyle(PrintLANPrimaryButton())
+            .disabled(restriction != nil)
         } else if job.usedFilaments.isEmpty {
             Text(L("Het filamentverbruik van dit pakket kon niet worden vastgesteld.")).foregroundStyle(.secondary)
-        } else if (!useAMS || !hasAMS) && !job.canStartWithoutAMS {
-            Text(L("Kies AMS-slots voor de gebruikte filamenten.")).foregroundStyle(.secondary)
+        } else {
+            let sources = Dictionary(uniqueKeysWithValues: job.usedFilaments.map { index in
+                (index, connection.printSources(for: job, filament: index))
+            })
+            if !job.canStartWithoutAMS, connection.status?.externalSpools.isEmpty == false,
+               !sources.values.contains(where: { $0.contains(where: \.isExternal) }) {
+                Text(L("Een externe spoel is beschikbaar als het pakket één filament aan die nozzle toewijst."))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(job.usedFilaments, id: \.self) { index in
+                let material = job.filamentTypes.indices.contains(index) ? job.filamentTypes[index] : ""
+                AMSAssignmentPicker(index: index, material: material,
+                                    slots: sources[index] ?? [], assignments: $assignments,
+                                    allowsExternal: job.canStartWithoutAMS,
+                                    onExternal: {
+                                        assignments = [index: AMSAssignmentPicker.externalSpool]
+                                        useAMS = false
+                                    })
+            }
+            Button(L("Start print"), systemImage: "play") {
+                connection.start(job, configuredModel: model, assignments: assignments,
+                                 options: printOptions ?? printDefaults, nozzleConfirmed: nozzleConfirmed)
+            }
+            .buttonStyle(PrintLANPrimaryButton())
+            .disabled(restriction != nil || !connection.canStartWithAssignments(job, assignments: assignments))
         }
     }
 
@@ -2849,7 +2859,7 @@ struct AMSAssignmentPicker: View {
                         choice(slot.id) { AMSSpoolLabel(slot: slot) }
                     }
                     if matching.isEmpty {
-                        Text(L("Geen AMS-slot met dit materiaal."))
+                        Text(L("Geen geschikte spoel met dit materiaal."))
                             .foregroundStyle(.secondary)
                     }
                     if assignments[index] != nil {

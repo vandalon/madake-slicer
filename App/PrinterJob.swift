@@ -171,7 +171,18 @@ struct PrinterJob: Identifiable, Sendable {
     let usedFilaments: [Int]
     let filamentTypes: [String]
     let filamentColors: [String]
+    private let filamentNozzleMap: [Int]
     var canStartWithoutAMS: Bool { usedFilaments.count == 1 }
+
+    func externalSpoolID(for filament: Int) -> Int? {
+        guard usedFilaments.contains(filament),
+              usedFilaments.allSatisfy({ filamentNozzleMap.indices.contains($0) && [1, 2].contains(filamentNozzleMap[$0]) })
+        else { return nil }
+        let nozzle = filamentNozzleMap[filament]
+        guard usedFilaments.filter({ filamentNozzleMap[$0] == nozzle }).count == 1 else { return nil }
+        // Bambu's filament map uses 1 for left and 2 for right.
+        return nozzle == 1 ? PrinterAMSSlot.externalAuxiliary : PrinterAMSSlot.externalMain
+    }
 
     init(file: URL, name: String, retainedFile: ModelFile? = nil, printerCopy: PrinterCopy? = nil) throws {
         let archive = try Archive(url: file, accessMode: .read)
@@ -192,7 +203,9 @@ struct PrinterJob: Identifiable, Sendable {
             throw JobError.singlePlateRequired
         }
 
-        activePlate = Self.readPlate(archive: archive, platePath: plate.path)
+        let plateMetadata = Self.sliceMetadata(archive: archive, platePath: plate.path)
+        activePlate = Self.readPlate(archive: archive, platePath: plate.path, metadataParts: plateMetadata.parts)
+        filamentNozzleMap = plateMetadata.filamentMap ?? profile.filamentMap
 
         var hash = Insecure.MD5()
         var tail = Data()
@@ -249,7 +262,8 @@ struct PrinterJob: Identifiable, Sendable {
             plates.count == 1 ? plates.first : nil
         }
         guard let plate else { return nil }
-        return readPlate(archive: archive, platePath: plate.path)
+        let metadata = sliceMetadata(archive: archive, platePath: plate.path)
+        return readPlate(archive: archive, platePath: plate.path, metadataParts: metadata.parts)
     }
 
     static func savedThumbnail(file: URL) throws -> CGImage? {
@@ -320,8 +334,8 @@ struct PrinterJob: Identifiable, Sendable {
         archive.filter(isSlicedPlate)
     }
 
-    private static func readPlate(archive: Archive, platePath: String) -> ActivePlate {
-        let parts = readParts(archive: archive, platePath: platePath)
+    private static func readPlate(archive: Archive, platePath: String, metadataParts: [Part]) -> ActivePlate {
+        let parts = metadataParts.isEmpty ? readPartBounds(archive: archive, platePath: platePath) : metadataParts
         let number = platePath.dropFirst("Metadata/plate_".count).dropLast(".gcode".count)
         let mask = readMetadata(archive, path: "Metadata/pick_\(number).png")
             .flatMap { PlateMask(png: $0, ids: Set(parts.map(\.id))) }
@@ -334,18 +348,18 @@ struct PrinterJob: Identifiable, Sendable {
         return ActivePlate(parts: parts, mask: mask, preview: preview)
     }
 
-    private static func readParts(archive: Archive, platePath: String) -> [Part] {
-        let plateNumber = Int(platePath.dropFirst("Metadata/plate_".count).dropLast(".gcode".count))
-        if let plateNumber, let xml = readMetadata(archive, path: "Metadata/slice_info.config") {
-            let parser = XMLParser(data: xml)
-            let reader = SlicePartReader()
-            parser.shouldResolveExternalEntities = false
-            parser.delegate = reader
-            if parser.parse(), let parts = reader.plates[plateNumber] {
-                let valid = validated(parts)
-                if !valid.isEmpty { return valid }
-            }
-        }
+    private static func sliceMetadata(archive: Archive, platePath: String) -> (parts: [Part], filamentMap: [Int]?) {
+        guard let plate = Int(platePath.dropFirst("Metadata/plate_".count).dropLast(".gcode".count)),
+              let xml = readMetadata(archive, path: "Metadata/slice_info.config") else { return ([], nil) }
+        let parser = XMLParser(data: xml)
+        let reader = SlicePartReader()
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = reader
+        guard parser.parse() else { return ([], nil) }
+        return (validated(reader.plates[plate] ?? []), reader.filamentMaps[plate])
+    }
+
+    private static func readPartBounds(archive: Archive, platePath: String) -> [Part] {
         let jsonPath = platePath.replacingOccurrences(of: ".gcode", with: ".json")
         guard let json = readMetadata(archive, path: jsonPath),
               let data = try? JSONDecoder().decode(PlateParts.self, from: json) else { return [] }
@@ -367,7 +381,9 @@ struct PrinterJob: Identifiable, Sendable {
 
     private final class SlicePartReader: NSObject, XMLParserDelegate {
         var plates: [Int: [Part]] = [:]
+        var filamentMaps: [Int: [Int]] = [:]
         private var plate: Int?
+        private var filamentMap: [Int]?
         private var parts: [Part] = []
         private var inPlate = false
 
@@ -377,8 +393,14 @@ struct PrinterJob: Identifiable, Sendable {
                 inPlate = true
                 plate = nil
                 parts = []
+                filamentMap = nil
             } else if inPlate, name == "metadata", attributes["key"] == "index" {
                 plate = attributes["value"].flatMap(Int.init)
+            } else if inPlate, name == "metadata", attributes["key"] == "filament_maps",
+                      let value = attributes["value"] {
+                let fields = value.split(whereSeparator: { $0 == "," || $0.isWhitespace })
+                let map = fields.compactMap { Int($0) }
+                if !map.isEmpty && map.count == fields.count { filamentMap = map }
             } else if inPlate, name == "object", let id = attributes["identify_id"].flatMap(Int.init) {
                 parts.append(Part(id: id, name: attributes["name"]))
             }
@@ -386,7 +408,10 @@ struct PrinterJob: Identifiable, Sendable {
 
         func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
             if name == "plate" {
-                if let plate { plates[plate] = parts }
+                if let plate {
+                    plates[plate] = parts
+                    filamentMaps[plate] = filamentMap
+                }
                 inPlate = false
             }
         }
@@ -398,8 +423,9 @@ struct PrinterJob: Identifiable, Sendable {
         let filament_type: [String]?
         let filamentColors: [String]
         let nozzleDiameters: [Double]
+        let filamentMap: [Int]
         private enum Keys: String, CodingKey {
-            case printer_model, printer_settings_id, filament_type, filament_colour, filament_color, nozzle_diameter
+            case printer_model, printer_settings_id, filament_type, filament_colour, filament_color, nozzle_diameter, filament_map
         }
 
         init(from decoder: Decoder) throws {
@@ -409,6 +435,12 @@ struct PrinterJob: Identifiable, Sendable {
             filament_type = try? container.decode([String].self, forKey: .filament_type)
             filamentColors = (try? container.decode([String].self, forKey: .filament_colour))
                 ?? (try? container.decode([String].self, forKey: .filament_color)) ?? []
+            let wireMap = try? container.decode([String].self, forKey: .filament_map)
+            filamentMap = (try? container.decode([Int].self, forKey: .filament_map))
+                ?? wireMap.flatMap { fields in
+                    let map = fields.compactMap(Int.init)
+                    return map.count == fields.count ? map : nil
+                } ?? []
             let list = (try? container.decode([Double].self, forKey: .nozzle_diameter))
                 ?? (try? container.decode([String].self, forKey: .nozzle_diameter)).flatMap { strings in
                     let sizes = strings.compactMap { Double($0) }
