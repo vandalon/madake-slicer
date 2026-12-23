@@ -37,6 +37,9 @@ struct AMSFilamentProfile: Identifiable {
 }
 
 enum AMSDryingPreset {
+    static let defaultHours = 12
+    static let allowedHours = 1...24
+
     private struct Profile: Decodable {
         let filament_dev_ams_drying_temperature: [String]?
     }
@@ -310,6 +313,7 @@ struct PrinterAMSReport: Decodable {
     let ams: [Unit]?
 
     let tray_exist_bits: PrinterAMSInfo?
+    let tray_reading_bits: PrinterAMSInfo?
     let tray_now: PrinterReading?
 
     func mergedSlots(_ previous: [PrinterAMSSlot]) -> [PrinterAMSSlot] {
@@ -422,6 +426,7 @@ struct PrinterStatus {
     var subtaskID: String?
     var skippedIDs: Set<Int> = []
     var currentLayer: Int?
+    private(set) var printStage: Int?
 
     var activePartJob: ActivePartJob? {
         guard isPrinting || isPaused else { return nil }
@@ -478,11 +483,14 @@ struct PrinterStatus {
         resumedErrorIDs.contains(issue.id)
     }
 
+    var printFault: PrinterDiagnostic? {
+        [printError, motionError].compactMap { $0 }.first { $0 != 0 }
+            .map { PrinterDiagnostic(printError: $0) }
+    }
+
     var reportedDiagnostics: [PrinterDiagnostic] {
         var issues = hmsDiagnostics.sorted { $0.severity.rawValue < $1.severity.rawValue }
-        if let code = printError ?? motionError, code != 0 {
-            issues.insert(PrinterDiagnostic(printError: code), at: 0)
-        }
+        if let printFault { issues.insert(printFault, at: 0) }
         var seen = Set<String>()
         return issues.filter { seen.insert($0.id).inserted }
     }
@@ -540,6 +548,7 @@ struct PrinterStatus {
         return mode <= 2 ? mode : nil
     }
     var amsSlots: [PrinterAMSSlot] = []
+    var hasAMS: Bool { !amsUnits.isEmpty || !amsSlots.isEmpty }
     private(set) var currentLegacySlot: Int?
     private(set) var loadedSlotsByTool: [Int: Int] = [:]
     private(set) var hasPerToolSlotReport = false
@@ -547,6 +556,7 @@ struct PrinterStatus {
     private var legacyFilamentPresent: Bool?
     private var packedExtruderBusy = false
     private var amsActivity: Int?
+    private var amsReadingTrays = false
     private var amsProtocolFlags: UInt64?
     private var accessoryFlags: UInt64?
     private var newProtocol = false
@@ -566,6 +576,10 @@ struct PrinterStatus {
 
     var isChangingFilament: Bool {
         packedExtruderBusy || [1, 2, 4, 7, 16].contains(amsActivity ?? 0)
+    }
+
+    var isLoadingOrScanningFilament: Bool {
+        packedExtruderBusy || amsActivity == 0x01 || amsActivity == 0x02 || amsReadingTrays
     }
 
     func filamentInTool(_ tool: Int) -> Int? {
@@ -602,21 +616,55 @@ struct PrinterStatus {
         case "PREPARE": L("Voorbereiden")
         case "PAUSE": L("Gepauzeerd")
         case "FINISH": L("Afgerond")
-        case "FAILED": L("Mislukt")
+        case "FAILED": L(isReadyForNewJob ? "Gereed · vorige print mislukt" : "Mislukt")
         case .some(let state): state
         case nil: L("Status onbekend")
+        }
+    }
+
+    var activityLabel: String {
+        guard isPrinting || state?.uppercased() == "PREPARE" else { return stateLabel }
+        return Self.activity(forStage: printStage) ?? stateLabel
+    }
+
+    static func activity(forStage stage: Int?) -> String? {
+        switch stage {
+        case 1, 40, 47, 48: return L("Bouwplaat nivelleren")
+        case 2: return L("Bouwplaat opwarmen")
+        case 3: return L("Trillingen kalibreren")
+        case 4: return L("Filament wisselen")
+        case 7: return L("Nozzle opwarmen")
+        case 8, 19: return L("Flow kalibreren")
+        case 9: return L("Bouwplaat scannen")
+        case 10: return L("Eerste laag inspecteren")
+        case 13: return L("Printkop naar beginpositie")
+        case 14: return L("Nozzle reinigen")
+        case 22: return L("Filament ontladen")
+        case 24: return L("Filament laden")
+        default: return nil
         }
     }
 
     var isPrinting: Bool { state?.uppercased() == "RUNNING" }
     var isPaused: Bool { state?.uppercased() == "PAUSE" }
     var isReadyForNewJob: Bool {
-        guard let state else { return false }
-        return ["IDLE", "READY", "FINISH"].contains(state.uppercased())
+        switch state?.uppercased() {
+        case "IDLE", "READY", "FINISH":
+            return true
+        case "FAILED":
+            // FAILED is the previous job's terminal result. Its stage and faults can remain
+            // in the report while the printer shows the notification.
+            return !isChangingFilament
+        default:
+            return false
+        }
     }
 
     mutating func apply(_ report: PrinterReport) {
-        let nextState = report.state?.uppercased()
+        let nextState = report.state.flatMap { value -> String? in
+            let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            return normalized.isEmpty ? nil : normalized
+        }
         let previousState = state?.uppercased()
         let changedJob = subtaskID != nil && report.subtaskID != nil && report.subtaskID != subtaskID
         let updatesDiagnostics = report.isFullStatus || report.printError?.value != nil ||
@@ -628,7 +676,11 @@ struct PrinterStatus {
             resumedErrorIDs.removeAll()
         }
         let newPause = previousState != nil && previousState != "PAUSE" && nextState == "PAUSE"
-        if let state = report.state { self.state = state }
+        if let nextState { state = nextState }
+        let stage = report.printStage?.value.flatMap { Int(exactly: $0) }
+        if stage != nil || report.isFullStatus || changedJob || (nextState != nil && nextState != previousState) {
+            printStage = stage
+        }
         if let file = report.file { self.file = file }
         if let gcodeFile = report.gcodeFile { self.gcodeFile = gcodeFile }
         if let reportedFile = report.reportedFile { self.reportedFile = reportedFile }
@@ -717,6 +769,11 @@ struct PrinterStatus {
         if let raw = report.amsStatus?.value, (0...65535).contains(raw) {
             amsActivity = Int(raw) >> 8
         }
+        if let bits = report.ams?.tray_reading_bits?.bits {
+            amsReadingTrays = bits != 0
+        } else if report.isFullStatus {
+            amsReadingTrays = false
+        }
         if let reading = report.filamentSensor?.value { legacyFilamentPresent = reading != 0 }
         if let bits = report.amsProtocolFlags?.value { amsProtocolFlags = bits }
         if let bits = report.accessories?.value { accessoryFlags = bits }
@@ -765,7 +822,7 @@ struct PrinterStatus {
         if let bits = report.legacyFlags?.value { legacyFlags = bits }
         if let bits = report.cameraSettings?.cfg?.value { cameraConfiguration = bits }
         if let bits = report.additionalCapabilities?.value { additionalCapabilities = bits }
-        if report.state != nil { updatedAt = Date() }
+        if nextState != nil { updatedAt = Date() }
     }
 }
 
@@ -920,6 +977,7 @@ struct PrinterReport: Decodable {
     let subtaskID: String?
     let skippedIDs: [Int]?
     let currentLayer: Int?
+    let printStage: PrinterReading?
     let progress: Int?
     let minutesRemaining: Int?
     let nozzle: Double?
@@ -1004,6 +1062,7 @@ struct PrinterReport: Decodable {
         case file = "subtask_name"
         case gcodeFile = "gcode_file", reportedFile = "file", subtaskID = "subtask_id"
         case skippedIDs = "s_objs", currentLayer = "layer_num"
+        case printStage = "stg_cur"
         case progress = "mc_percent"
         case minutesRemaining = "mc_remaining_time"
         case nozzle = "nozzle_temper"
@@ -1028,7 +1087,7 @@ struct PrinterReport: Decodable {
     }
 
     var hasTelemetry: Bool {
-        isFullStatus || state != nil || file != nil || gcodeFile != nil || reportedFile != nil || skippedIDs != nil || currentLayer != nil || progress != nil || minutesRemaining != nil ||
+        isFullStatus || state != nil || printStage?.value != nil || file != nil || gcodeFile != nil || reportedFile != nil || skippedIDs != nil || currentLayer != nil || progress != nil || minutesRemaining != nil ||
             printError?.value != nil || motionError?.value != nil || hms?.diagnostics != nil ||
             capabilities?.value != nil || configuration?.value != nil || cameraSettings?.cfg?.value != nil ||
             legacyFlags?.value != nil || additionalCapabilities?.value != nil ||
@@ -1095,7 +1154,7 @@ enum PrinterFilamentAction: Hashable {
 
 @MainActor
 final class PrinterConnection: NSObject, ObservableObject, @preconcurrency CocoaMQTTDelegate {
-    enum Phase { case disconnected, connecting, connected }
+    enum Phase { case disconnected, connecting, connected, reconnecting }
     enum StopFeedback {
         case waiting, rejected, unconfirmed, ended
 
@@ -1131,6 +1190,9 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
     @Published private(set) var uploadingJobID: UUID?
     @Published private(set) var uploadProgress: Progress?
     @Published private(set) var uploadedJobID: UUID?
+    @Published private(set) var startingJobID: UUID?
+    private var startSequenceID: String?
+    private var startTimeout: Task<Void, Never>?
 
     private var uploadedName: String?
     private var client: CocoaMQTT?
@@ -1139,6 +1201,11 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
     @Published private var diagnosticLogs: [String: [PrinterDiagnosticLogEntry]] = {
         guard let data = UserDefaults.standard.data(forKey: diagnosticLogKey) else { return [:] }
         return (try? JSONDecoder().decode([String: [PrinterDiagnosticLogEntry]].self, from: data)) ?? [:]
+    }()
+    private static let failureLogKey = "printLANFailureLog"
+    @Published private var failureLogs: [String: [PrinterFailureLogEntry]] = {
+        guard let data = UserDefaults.standard.data(forKey: failureLogKey) else { return [:] }
+        return (try? JSONDecoder().decode([String: [PrinterFailureLogEntry]].self, from: data)) ?? [:]
     }()
     private static let diagnosticDismissalKey = "printLANDiagnosticDismissals"
     private lazy var savedDiagnosticDismissals: [String: [String: PrinterDiagnostic]] = {
@@ -1158,6 +1225,9 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
     private var activePartGeneration = 0
     private var sequence: UInt32 = 0
     private var firstReportTimeout: Task<Void, Never>?
+    private var connectionTarget: (host: String, serial: String, code: String)?
+    private var reconnectTask: Task<Void, Never>?
+    private var reconnectDelay = 1
 
     private var reportTopic: String { "device/\(deviceSerial)/report" }
     private var requestTopic: String { "device/\(deviceSerial)/request" }
@@ -1189,35 +1259,64 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
             message = L("Vul een IP-adres of hostnaam, serienummer en LAN-toegangscode in.")
             return
         }
+        connectionTarget = (host, serial, accessCode)
+        openTransport()
+    }
+
+    private func openTransport() {
+        guard let target = connectionTarget else { return }
         let certificates = BambuTLS.certificates
         guard !certificates.isEmpty, FTPSBridge.isAvailable else {
-            message = L("De Bambu-certificaten konden niet worden geladen.")
+            endConnection(L("De Bambu-certificaten konden niet worden geladen."))
             return
         }
 
         trustRejected = false
-        deviceSerial = serial
-        let mqtt = CocoaMQTT(clientID: "PrintLAN-\(UUID().uuidString.prefix(12))", host: host, port: 8883)
+        deviceSerial = target.serial
+        let mqtt = CocoaMQTT(clientID: "PrintLAN-\(UUID().uuidString.prefix(12))", host: target.host, port: 8883)
         mqtt.logLevel = .off
         mqtt.username = "bblp"
-        mqtt.password = accessCode
+        mqtt.password = target.code
         mqtt.enableSSL = true
-        mqtt.tlsServerName = serial
+        mqtt.tlsServerName = target.serial
         mqtt.manuallyEvaluateTrust = true
         mqtt.trustedServerCertificates = certificates
         mqtt.usesSystemTrustStore = false
         mqtt.delegateQueue = .main
         mqtt.delegate = self
         client = mqtt
-        phase = .connecting
+        if phase != .reconnecting { phase = .connecting }
         guard mqtt.connect(timeout: 10) else {
-            endConnection(L("De printerverbinding kon niet worden gestart."))
+            if phase == .reconnecting { retryTransport() }
+            else { endConnection(L("De printerverbinding kon niet worden gestart.")) }
             return
         }
         firstReportTimeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(15))
-            guard !Task.isCancelled, self?.phase == .connecting else { return }
-            self?.endConnection(L("Geen status ontvangen. Controleer LAN-modus, serienummer en toegangscode."))
+            guard !Task.isCancelled, let self, self.client === mqtt else { return }
+            if self.phase == .reconnecting { self.retryTransport() }
+            else if self.phase == .connecting {
+                self.endConnection(L("Geen status ontvangen. Controleer LAN-modus, serienummer en toegangscode."))
+            }
+        }
+    }
+
+    private func retryTransport() {
+        closeTransport()
+        guard connectionTarget != nil, status != nil else {
+            endConnection(L("De verbinding met de printer is verbroken."))
+            return
+        }
+        phase = .reconnecting
+        let delay = reconnectDelay
+        reconnectDelay = min(delay * 2, 15)
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.reconnectTask = nil
+            self.openTransport()
         }
     }
 
@@ -1234,6 +1333,64 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
 
     func diagnosticLog(for serial: String) -> [PrinterDiagnosticLogEntry] {
         diagnosticLogs[serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()] ?? []
+    }
+
+    func failureLog(for serial: String) -> [PrinterFailureLogEntry] {
+        guard !isDemo else { return [] }
+        return failureLogs[serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()] ?? []
+    }
+
+    func dismissFailure(_ id: UUID, for serial: String) {
+        let printer = serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard var entries = failureLogs[printer], let index = entries.firstIndex(where: { $0.id == id })
+        else { return }
+        entries[index].dismissed = true
+        saveFailures(entries, for: printer)
+    }
+
+    private func recordFailedPrint(_ snapshot: PrinterStatus, previous: PrinterStatus?) {
+        let printer = deviceSerial.uppercased()
+        guard !isDemo, !printer.isEmpty, snapshot.state == "FAILED" else { return }
+        let jobID = snapshot.subtaskID.flatMap { $0.isEmpty || $0 == "0" ? nil : $0 }
+        let filename = [snapshot.file, snapshot.gcodeFile, snapshot.reportedFile]
+            .compactMap { $0 }.first { !$0.isEmpty }
+        let wasActive = previous.map {
+            $0.isPrinting || $0.isPaused || $0.state == "PREPARE" || $0.state == "SLICING"
+        } == true
+        let sameRunningJob = wasActive &&
+            (jobID == nil || previous?.subtaskID == nil || previous?.subtaskID == "0" || previous?.subtaskID == jobID)
+        let fault = snapshot.printFault ?? (sameRunningJob ? previous?.printFault : nil)
+        let related = snapshot.diagnostics.filter { issue in
+            if fault?.code == "0300400B", issue.isInvalidSliceAlert { return true }
+            return sameRunningJob && issue.isHMS && issue.severity == .error &&
+                !issue.isCommandVerificationFailure && (previous?.reportedDiagnostics.contains(issue) == false)
+        }
+        var entries = failureLogs[printer] ?? []
+        if !wasActive, let latest = entries.first, latest.matches(jobID: jobID, filename: filename) {
+            let resolvedID = latest.jobID ?? jobID
+            let resolvedFilename = latest.filename ?? filename
+            let resolvedFault = latest.fault ?? fault
+            let newRelated = related.filter { !latest.relatedErrors.contains($0) }
+            guard resolvedID != latest.jobID || resolvedFilename != latest.filename ||
+                    resolvedFault != latest.fault || !newRelated.isEmpty
+            else { return }
+            entries[0].jobID = resolvedID
+            entries[0].filename = resolvedFilename
+            entries[0].fault = resolvedFault
+            entries[0].relatedErrors = Array((latest.relatedErrors + newRelated).prefix(8))
+        } else {
+            let stage = sameRunningJob ? previous?.printStage ?? snapshot.printStage : snapshot.printStage
+            entries.insert(PrinterFailureLogEntry(jobID: jobID, filename: filename, stage: stage, fault: fault,
+                                                  relatedErrors: Array(related.prefix(8))), at: 0)
+        }
+        saveFailures(Array(entries.prefix(50)), for: printer)
+    }
+
+    private func saveFailures(_ entries: [PrinterFailureLogEntry], for printer: String) {
+        failureLogs[printer] = entries
+        if let data = try? JSONEncoder().encode(failureLogs) {
+            UserDefaults.standard.set(data, forKey: Self.failureLogKey)
+        }
     }
 
     private func recordDiagnostics(from snapshot: PrinterStatus) {
@@ -1443,9 +1600,25 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
     }
 
     func scanRFID(_ slot: PrinterAMSSlot) {
-        guard let status = recentStatus(), status.isReadyForNewJob,
-              status.amsSlots.contains(where: { $0.id == slot.id }) else { return }
+        guard !slot.isExternal, spoolSettingsRestriction(for: slot) == nil,
+              status?.isChangingFilament == false else { return }
         sendSetting("ams_get_rfid", ["ams_id": slot.unit, "slot_id": slot.slot])
+    }
+
+    func spoolSettingsRestriction(for slot: PrinterAMSSlot) -> String? {
+        guard phase == .connected else { return L("De verbinding met de printer is verbroken.") }
+        guard let status, status.state != nil,
+              isDemo || Date().timeIntervalSince(status.updatedAt) < 30 else {
+            return L("Vernieuw de printerstatus voordat je een opdracht stuurt.")
+        }
+        guard status.isReadyForNewJob else {
+            return String(format: L("Spoelinstellingen zijn nu geblokkeerd. Printerstatus: %@."), status.stateLabel)
+        }
+        let slots = slot.isExternal ? status.externalSpools : status.amsSlots
+        guard slots.contains(where: { $0.id == slot.id }) else {
+            return L("De printer meldt deze spoel niet meer. Vernieuw de status of controleer de spoel.")
+        }
+        return nil
     }
 
     func filamentActions(for slot: PrinterAMSSlot) -> [PrinterFilamentAction] {
@@ -1562,11 +1735,10 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         let extruder_id: Int?
     }
 
-    func setFilament(_ slot: PrinterAMSSlot, profile: AMSFilamentProfile, color: String) {
+    func setFilament(_ slot: PrinterAMSSlot, profile: AMSFilamentProfile, color: String) -> Bool {
         let hex = color.trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "#")))
-        guard let status = recentStatus(), status.isReadyForNewJob,
-              (slot.isExternal ? status.externalSpools : status.amsSlots).contains(where: { $0.id == slot.id }),
-              hex.range(of: "^[0-9A-Fa-f]{6}$", options: .regularExpression) != nil else { return }
+        guard spoolSettingsRestriction(for: slot) == nil,
+              hex.range(of: "^[0-9A-Fa-f]{6}$", options: .regularExpression) != nil else { return false }
         var fields: [String: Any] = [
             "ams_id": slot.unit, "slot_id": slot.slot, "tray_id": slot.isExternal ? PrinterAMSSlot.externalAuxiliary : slot.slot,
             "tray_id_name": profile.name, "tray_info_idx": profile.id, "tray_type": profile.type,
@@ -1574,18 +1746,32 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
             "nozzle_temp_max": profile.high
         ]
         if slot.isExternal { fields["setting_id"] = "" }
-        sendSetting("ams_filament_setting", fields)
+        return sendSetting("ams_filament_setting", fields)
+    }
+
+    func dryingRestriction(unit: Int, starting: Bool) -> String? {
+        guard phase == .connected, let status,
+              let sensor = status.amsUnits.first(where: { $0.unitID == unit && $0.canDry }) else {
+            return L("De printer meldt geen ondersteunde AMS-droger.")
+        }
+        if pendingFilament != nil || status.isLoadingOrScanningFilament {
+            return L("Wacht tot de AMS klaar is met filament laden of scannen.")
+        }
+        if starting, sensor.dryingInProgress {
+            return L("De AMS is bezig met drogen of afkoelen.")
+        }
+        return nil
     }
 
     func setDrying(unit: Int, material: String, temperature: Int, hours: Int, rotate: Bool, enabled: Bool) {
-        guard phase == .connected, let sensor = status?.amsUnits.first(where: { $0.unitID == unit && $0.canDry }) else {
-            message = L("De printer meldt geen ondersteunde AMS-droger.")
+        if let restriction = dryingRestriction(unit: unit, starting: enabled) {
+            message = restriction
             return
         }
         if enabled {
-            guard let status = recentStatus() else { return }
-            guard status.isReadyForNewJob, !sensor.dryingInProgress else {
-                message = L("Start drogen wanneer de printer gereed is en de AMS niet al droogt.")
+            guard let status = recentStatus(),
+                  let sensor = status.amsUnits.first(where: { $0.unitID == unit && $0.canDry }) else {
+                refresh()
                 return
             }
             let materials = status.amsSlots.filter { $0.unit == unit }.map(\.material)
@@ -1594,7 +1780,7 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
                 return
             }
             guard (35...AMSDryingPreset.temperatureLimit(for: sensor, materials: materials)).contains(temperature),
-                  (1...12).contains(hours) else {
+                  AMSDryingPreset.allowedHours.contains(hours) else {
                 message = L("Controleer de droogtemperatuur en duur voor deze AMS.")
                 return
             }
@@ -1610,18 +1796,118 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
     var activePartPlate: PrinterJob.ActivePlate? {
         guard let key = status?.activePartJob else { return nil }
         if fetchedPartJob == key, let fetchedPlate { return fetchedPlate }
+        return startedJob(matching: key)?.activePlate
+    }
+
+    var confirmedStartedJobID: UUID? {
+        guard let status, let key = startJobIdentity(in: status) else { return nil }
+        return startedJob(matching: key)?.id
+    }
+
+    private func startJobIdentity(in status: PrinterStatus) -> ActivePartJob? {
+        if status.state == "PREPARE" || status.state == "SLICING" {
+            return ActivePartJob(title: status.file, gcodePath: status.gcodeFile,
+                                 filePath: status.reportedFile, subtaskID: status.subtaskID)
+        }
+        return status.activePartJob
+    }
+
+    private func startedJob(matching key: ActivePartJob) -> PrinterJob? {
         guard let startedJob else { return nil }
         let expected = startedJob.remoteName
         let names = [key.title, key.gcodePath, key.filePath]
             .compactMap { $0?.split(separator: "/").last.map(String.init) }
         guard names.contains(expected) ||
                 names.contains(expected.replacingOccurrences(of: ".gcode.3mf", with: "")) else { return nil }
-        return startedJob.job.activePlate
+        return startedJob.job
     }
 
     var skippableParts: [PrinterJob.Part] {
         let skipped = status?.skippedIDs ?? []
         return (activePartPlate?.parts ?? []).filter { !skipped.contains($0.id) }
+    }
+
+    struct SavedPrint: Identifiable, Sendable {
+        let name: String
+        let directory: String
+        var id: String { directory + name }
+    }
+
+    func savedPrints() async throws -> [SavedPrint] {
+        try await fetchSavedPrint { endpoint, ca, progress in
+            let listing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: listing) }
+            var files: [SavedPrint] = []
+            var listedDirectory = false
+            var lastError: Error?
+            for directory in ["", "cache/"] {
+                guard !progress.isCancelled else { throw CancellationError() }
+                do {
+                    try FTPSBridge.list(directory: directory, to: listing, host: endpoint.host,
+                                        serial: endpoint.serial, code: endpoint.code, ca: ca, progress: progress)
+                    let data = try Data(contentsOf: listing)
+                    let names = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
+                    for entry in names {
+                        let name = entry.hasPrefix(directory) ? entry.dropFirst(directory.count) : entry
+                        guard name.lowercased().hasSuffix(".3mf"), name.utf8.count <= 255,
+                              !name.contains("/"), !name.contains("\\"), !name.contains("\0") else { continue }
+                        files.append(SavedPrint(name: String(name), directory: directory))
+                    }
+                    listedDirectory = true
+                } catch {
+                    lastError = error
+                }
+            }
+            if !listedDirectory, let lastError { throw lastError }
+            var seen = Set<String>()
+            return files.filter { seen.insert($0.id).inserted }.sorted {
+                let order = $0.name.localizedStandardCompare($1.name)
+                return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+            }
+        }
+    }
+
+    func openSavedPrint(_ print: SavedPrint) async throws -> PrinterJob {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".gcode.3mf")
+        do {
+            return try await fetchSavedPrint { endpoint, ca, progress in
+                try FTPSBridge.download(path: print.id, to: file, host: endpoint.host, serial: endpoint.serial,
+                                        code: endpoint.code, ca: ca, progress: progress)
+                return try PrinterJob(file: file, name: print.name)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
+    }
+
+    func savedPrintThumbnail(_ print: SavedPrint) async throws -> CGImage? {
+        try await fetchSavedPrint { endpoint, ca, progress in
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".3mf")
+            defer { try? FileManager.default.removeItem(at: file) }
+            try FTPSBridge.download(path: print.id, to: file, host: endpoint.host, serial: endpoint.serial,
+                                    code: endpoint.code, ca: ca, progress: progress)
+            guard !progress.isCancelled else { throw CancellationError() }
+            return try PrinterJob.savedThumbnail(file: file)
+        }
+    }
+
+    private func fetchSavedPrint<T: Sendable>(
+        _ operation: @escaping @Sendable (PrinterLANEndpoint, URL, Progress) throws -> T
+    ) async throws -> T {
+        guard let endpoint, let activeClient = client, FTPSBridge.isAvailable,
+              let ca = Bundle.main.url(forResource: "BambuPrinterCA", withExtension: "pem")
+        else { throw CocoaError(.fileReadNoPermission) }
+        let progress = Progress(totalUnitCount: -1)
+        let result = await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) {
+                Result { try operation(endpoint, ca, progress) }
+            }.value
+        } onCancel: {
+            progress.cancel()
+        }
+        guard !Task.isCancelled, client === activeClient else { throw CancellationError() }
+        return try result.get()
     }
 
     func loadActiveParts() async {
@@ -1735,27 +2021,28 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         let obj_list: [Int]
     }
 
-    private func sendSetting(_ name: String, _ fields: [String: Any], section: String = "print") {
-        guard let client else { return }
+    @discardableResult
+    private func sendSetting(_ name: String, _ fields: [String: Any], section: String = "print") -> Bool {
+        guard phase == .connected, let client else { return false }
         sequence &+= 1
         var command = fields
         command["command"] = name
         command["sequence_id"] = String(sequence)
         guard let data = try? JSONSerialization.data(withJSONObject: [section: command]),
-              let body = String(data: data, encoding: .utf8) else { return }
+              let body = String(data: data, encoding: .utf8) else { return false }
         let sent = client.publish(requestTopic, withString: body, qos: .qos1, retained: false) >= 0
         message = sent ? L("Instelling verstuurd. Wacht op bevestiging van de printer.") : L("Instelling kon niet worden verstuurd.")
+        return sent
     }
 
     func upload(_ job: PrinterJob, configuredModel: String) {
-        guard uploadingJobID == nil, let endpoint, let activeClient = client else { return }
+        guard uploadingJobID == nil, startingJobID == nil, let endpoint, let activeClient = client else { return }
         guard job.model == configuredModel else {
             message = L("Kies het printermodel dat bij dit printpakket hoort.")
             return
         }
-        guard let status = recentStatus(), status.isReadyForNewJob,
-              let ca = Bundle.main.url(forResource: "BambuPrinterCA", withExtension: "pem") else {
-            message = L("De printer moet gereed zijn voordat je een pakket uploadt.")
+        guard let ca = Bundle.main.url(forResource: "BambuPrinterCA", withExtension: "pem") else {
+            message = L("Het printercertificaat ontbreekt in deze build.")
             return
         }
 
@@ -1767,15 +2054,18 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         uploadedName = nil
         message = nil
         Task {
+            defer {
+                uploadingJobID = nil
+                uploadProgress = nil
+            }
+            guard !progress.isCancelled, client === activeClient else { return }
             let result = await Task.detached(priority: .userInitiated) {
                 Result {
                     try FTPSBridge.upload(file: job.file, name: name, host: endpoint.host,
                                           serial: endpoint.serial, code: endpoint.code, ca: ca, progress: progress)
                 }
             }.value
-            uploadingJobID = nil
-            uploadProgress = nil
-            guard client === activeClient else { return }
+            guard !progress.isCancelled, client === activeClient else { return }
             switch result {
             case .success:
                 uploadedJobID = job.id
@@ -1790,10 +2080,20 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
     func cancelUpload() { uploadProgress?.cancel() }
 
     func start(_ job: PrinterJob, configuredModel: String, assignments: [Int: Int], options: PrinterStartOptions) {
-        guard job.model == configuredModel,
+        guard startingJobID == nil, job.model == configuredModel,
               uploadedJobID == job.id, let name = uploadedName else { return }
-        guard let status = recentStatus(), status.isReadyForNewJob else {
-            message = L("De printer meldt zich nog niet als gereed voor een nieuwe print.")
+        guard let status = recentStatus() else {
+            refresh()
+            return
+        }
+        if status.isChangingFilament {
+            message = L("Wacht tot de printer klaar is met filament wisselen.")
+            refresh()
+            return
+        }
+        guard status.isReadyForNewJob else {
+            message = String(format: L("Printen kan nu niet starten. Printerstatus: %@."), status.activityLabel)
+            refresh()
             return
         }
         let useAMS = !assignments.isEmpty
@@ -1813,10 +2113,24 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
                                         mapping: mapping, usesIntegerFlags: usesIntegerFlags, options: options)
         if publish(["print": request], qos: .qos1) {
             startedJob = (job, name)
-            uploadedJobID = nil
-            uploadedName = nil
+            startingJobID = job.id
+            startSequenceID = request.sequenceID
             message = L("Startopdracht verstuurd. Wacht op de status van de printer.")
+            startTimeout = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                guard let self, !Task.isCancelled, self.startSequenceID == request.sequenceID else { return }
+                self.finishStart()
+                self.message = L("De printer heeft de start niet bevestigd. Controleer de printerstatus.")
+                self.refresh()
+            }
         }
+    }
+
+    private func finishStart() {
+        startTimeout?.cancel()
+        startTimeout = nil
+        startSequenceID = nil
+        startingJobID = nil
     }
 
     func canStartWithAMS(_ job: PrinterJob, assignments: [Int: Int]) -> Bool {
@@ -1914,15 +2228,17 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
             pushTarget: requestingStatus ? 1 : nil,
             param: requestingStatus || section == "info" ? nil : param
         )]
-        publish(request, qos: requestingStatus ? .qos0 : .qos1)
+        publish(request, qos: requestingStatus ? .qos0 : .qos1,
+                duringConnection: requestingStatus || section == "info")
     }
 
     @discardableResult
-    private func publish<T: Encodable>(_ request: T, qos: CocoaMQTTQoS) -> Bool {
-        guard let client, let data = try? JSONEncoder().encode(request),
+    private func publish<T: Encodable>(_ request: T, qos: CocoaMQTTQoS, duringConnection: Bool = false) -> Bool {
+        guard phase == .connected || duringConnection,
+              let client, let data = try? JSONEncoder().encode(request),
               let body = String(data: data, encoding: .utf8) else { return false }
         let sent = client.publish(requestTopic, withString: body, qos: qos, retained: false) >= 0
-        message = sent ? nil : L("De opdracht kon niet worden verstuurd.")
+        if !duringConnection { message = sent ? nil : L("De opdracht kon niet worden verstuurd.") }
         return sent
     }
 
@@ -1962,10 +2278,7 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         }
     }
 
-    private func endConnection(_ message: String?) {
-        finishStop(nil)
-        finishBedTemperature(nil)
-        bedTemperatureRejection = nil
+    private func closeTransport() {
         cancelUpload()
         firstReportTimeout?.cancel()
         firstReportTimeout = nil
@@ -1974,8 +2287,20 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         previous?.delegate = nil
         previous?.disconnect()
         previous?.password = nil
-        status = nil
         printerIntermediates = []
+    }
+
+    private func endConnection(_ message: String?) {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectDelay = 1
+        connectionTarget = nil
+        finishStart()
+        finishStop(nil)
+        finishBedTemperature(nil)
+        bedTemperatureRejection = nil
+        closeTransport()
+        status = nil
         startedJob = nil
         fetchedPlate = nil
         fetchedPartJob = nil
@@ -2001,6 +2326,8 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         return PrinterLANEndpoint(host: client.host, serial: deviceSerial, code: password,
                                   intermediates: printerIntermediates)
     }
+
+    var selectedPrinterSerial: String? { connectionTarget?.serial }
 
     func mqtt(_ mqtt: CocoaMQTT, didReceive trust: SecTrust, completionHandler: @escaping (Bool) -> Void) {
         guard mqtt === client else {
@@ -2074,7 +2401,7 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
                                "set_door_stat", "set_against_continued_heating_mode"]
         if let command = report.command,
            PrinterCommand(rawValue: command) != nil || settingCommands.contains(command) ||
-                ["print_speed", "ledctrl", "project_file"].contains(command),
+                ["print_speed", "ledctrl"].contains(command),
            let result = report.result, result.lowercased() != "success" {
             self.message = L("De printer heeft de opdracht geweigerd. Controleer welke bediening je firmware lokaal toestaat.")
         }
@@ -2083,10 +2410,30 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
            report.result?.lowercased() == "success" {
             self.message = L("De printer heeft de instelling geaccepteerd.")
         }
-        if report.command == "project_file", report.result?.lowercased() == "success" {
-            self.message = L("De printer heeft het printpakket geaccepteerd.")
+        if report.command == "project_file",
+           let sequence = startSequenceID, report.sequenceID == nil || report.sequenceID == sequence {
+            if (report.errorNumber?.value ?? 0) != 0 ||
+                report.result.map({ $0.lowercased() != "success" }) == true {
+                let rejection = CommandRejection(report: report)
+                finishStart()
+                startedJob = nil
+                if let reason = rejection.reason {
+                    self.message = String(format: L("De printer heeft de startopdracht geweigerd: %@"), reason)
+                } else if let code = rejection.code {
+                    self.message = String(format: L("De printer heeft de startopdracht geweigerd (fout %@)."), String(code))
+                } else {
+                    self.message = L("De printer heeft de startopdracht geweigerd. Controleer het printerscherm.")
+                }
+            } else if report.result?.lowercased() == "success" {
+                self.message = L("De printer heeft het printpakket geaccepteerd.")
+            }
         }
         guard report.hasTelemetry else { return }
+        if phase == .reconnecting {
+            // Controls must wait for a current job state. A delta can omit it.
+            guard let state = report.state,
+                  !state.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        }
         var snapshot = status ?? PrinterStatus(
             dismissedDiagnostics: savedDiagnosticDismissals[deviceSerial.uppercased()] ?? [:]
         )
@@ -2135,9 +2482,22 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
                 snapshot.currentLayer = nil
             }
         }
+        if let key = startJobIdentity(in: snapshot), let job = startedJob(matching: key),
+           uploadedJobID == job.id {
+            finishStart()
+            uploadedJobID = nil
+            uploadedName = nil
+            self.message = nil
+        } else if startingJobID != nil, snapshot.state == "FAILED", status?.state != "FAILED",
+                  startedJob(matching: ActivePartJob(title: snapshot.file, gcodePath: snapshot.gcodeFile,
+                                                      filePath: snapshot.reportedFile, subtaskID: snapshot.subtaskID)) != nil {
+            finishStart()
+        }
         saveDiagnosticDismissals(from: snapshot)
         recordDiagnostics(from: snapshot)
+        recordFailedPrint(snapshot, previous: status)
         status = snapshot
+        reconnectDelay = 1
         phase = .connected
         firstReportTimeout?.cancel()
         firstReportTimeout = nil
@@ -2147,6 +2507,10 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         guard mqtt === client else { return }
         if trustRejected {
             endConnection(L("Het certificaat van de printer kon niet worden gecontroleerd. Controleer het serienummer en de datum op je iPhone."))
+            return
+        }
+        if phase == .connected || phase == .reconnecting {
+            retryTransport()
             return
         }
         endConnection(phase == .connecting

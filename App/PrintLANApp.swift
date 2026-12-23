@@ -30,6 +30,7 @@ private struct PrintLANHome: View {
     private enum Tab: String { case projects, printer }
     @Environment(\.printLANAccent) private var accent
     @AppStorage("printLANLastTab") private var tab: Tab = .projects
+    @AppStorage("printerSerial") private var printerSerial = ""
     @State private var incomingFile: URL?
     @StateObject private var connection = PrinterConnection()
     @State private var pendingJob: PrinterJob?
@@ -43,8 +44,9 @@ private struct PrintLANHome: View {
             ImportView(incomingFile: $incomingFile, connection: connection, printDefaults: printDefaults) { job, options, assignments in
                 pendingJob = job
                 pendingOptions = options
-                pendingAssignments = assignments.filter { $0.value >= 0 && job.usedFilaments.contains($0.key) }
-                pendingUseAMS = !pendingAssignments.isEmpty
+                pendingAssignments = assignments
+                pendingUseAMS = !assignments.values.contains(AMSAssignmentPicker.externalSpool) &&
+                    (!pendingAssignments.isEmpty || connection.status?.hasAMS == true)
                 tab = .printer
             }
                 .tabItem { Label(L("Projecten"), systemImage: "square.stack.3d.up") }
@@ -60,6 +62,7 @@ private struct PrintLANHome: View {
                     }
                 }
                 .tag(Tab.printer)
+                .badge(connection.failureLog(for: printerSerial).first?.dismissed == false ? Text("!") : nil)
         }
         .tint(accent.tint)
         .onOpenURL {
@@ -74,6 +77,9 @@ private struct ImportView: View {
     @ObservedObject var connection: PrinterConnection
     let printDefaults: PrinterStartOptions
     let prepareJob: (PrinterJob, PrinterStartOptions?, [Int: Int]) -> Void
+    @State private var showSavedPrints = false
+    @State private var savedModels: [URL] = []
+    @State private var cacheNotice: String?
     @AppStorage("printerModel") private var pairedModel = ""
     @State private var browsingSite: ModelSite?
     @State private var geometryMachine: GeometryMachine?
@@ -92,15 +98,18 @@ private struct ImportView: View {
     @State private var printOptions: PrinterStartOptions?
     @State private var assignments: [Int: Int] = [:]
     @State private var layouts: [String: (mode: ProjectPlacement, preview: ProjectPlateLayout)] = [:]
+    @State private var excludedParts: [String: Set<Int>] = [:]
+    @State private var filamentOverrides: [Int: GeometryMaterial] = [:]
 
     @State private var projectID = UUID()
-    @State private var renderedPlate: (id: String, preview: ProjectPlateRender)?
+    @State private var renderedPlate: (id: String, preview: ProjectPlateRender, excluded: Set<Int>)?
     @State private var plateOutlines: [String: ProjectPlateLayout] = [:]
     @State private var plateThumbnails: [String: PlateThumbnail] = [:]
 
     private struct PlateRequest: Hashable {
         let projectID: UUID
         let plateID: String
+        let excluded: Set<Int>
     }
 
     private var geometryProfile: GeometrySliceProfile? {
@@ -124,7 +133,12 @@ private struct ImportView: View {
     }
 
     private var canSlice: Bool {
+        if !(excludedParts[selectedPlate] ?? []).isEmpty || renderedPlate?.id == selectedPlate {
+            guard renderedPlate?.id == selectedPlate,
+                  renderedPlate?.excluded == (excludedParts[selectedPlate] ?? []) else { return false }
+        }
         guard canPlace, layouts[selectedPlate]?.preview.fits != false else { return false }
+        if renderedPlate?.id == selectedPlate, renderedPlate?.preview.layout.fits == false { return false }
         if project?.requiresGeometryProfile == true {
             return renderedPlate?.id == selectedPlate && renderedPlate?.preview.layout.fits == true
         }
@@ -158,6 +172,11 @@ private struct ImportView: View {
                         }
                         .padding(.vertical, 12)
                     }
+                    Section {
+                        Button(L("Opgeslagen prints"), systemImage: "clock.arrow.circlepath") {
+                            showSavedPrints = true
+                        }
+                    }
                     Section(L("Zoek 3D-modellen")) {
                         ForEach(ModelSite.allCases) { site in
                             Button {
@@ -175,6 +194,9 @@ private struct ImportView: View {
                 }
                 if let error {
                     Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                }
+                if let cacheNotice {
+                    Text(cacheNotice).foregroundStyle(.secondary)
                 }
                 if let importedJob {
                     Section {
@@ -204,13 +226,19 @@ private struct ImportView: View {
                         geometryProfileSection
                     }
                     printOptionsSection
-                    if !project.requiresGeometryProfile { placementSection(project) }
+                    if !project.requiresGeometryProfile {
+                        placementSection(project)
+                        projectFilamentSection(project)
+                    }
                     if let job = generated?.job {
                         filamentSection(types: job.filamentTypes, indices: job.usedFilaments)
                     } else if let geometryProfile {
                         filamentSection(types: [geometryProfile.material.type], indices: [0])
                     } else if !project.requiresGeometryProfile {
-                        filamentSection(types: project.filamentTypes, indices: Array(project.filamentTypes.indices))
+                        let types = project.filamentTypes.enumerated().map { index, type in
+                            filamentOverrides[index]?.type ?? type
+                        }
+                        filamentSection(types: types, indices: Array(types.indices))
                     }
                     Section {
                         if slicing {
@@ -266,19 +294,39 @@ private struct ImportView: View {
             .navigationDestination(item: $browsingSite) { site in
                 ModelBrowser(site: site) { incomingFile = $0 }
             }
+            .navigationDestination(isPresented: $showSavedPrints) {
+                List {
+                    if savedModels.isEmpty {
+                        ContentUnavailableView(L("Geen lokaal opgeslagen prints"), systemImage: "clock",
+                                               description: Text(L("Modelimport wordt automatisch bewaard.")))
+                    }
+                    ForEach(savedModels, id: \.self) { file in
+                        Button(file.lastPathComponent, systemImage: "doc") {
+                            showSavedPrints = false
+                            open(file, saved: true)
+                        }
+                        .disabled(busy)
+                    }
+                }
+                .navigationTitle(L("Opgeslagen prints"))
+                .navigationBarTitleDisplayMode(.inline)
+                .task { await loadSavedModels() }
+            }
             .onChange(of: incomingFile, initial: true) { _, _ in
                 consumeIncomingFile()
             }
-            .task(id: PlateRequest(projectID: projectID, plateID: selectedPlate)) {
+            .task(id: PlateRequest(projectID: projectID, plateID: selectedPlate,
+                                   excluded: excludedParts[selectedPlate] ?? [])) {
                 await loadPlatePreview()
             }
             .task(id: projectID) {
                 await loadPlateThumbnails()
             }
+            .task { await loadSavedModels() }
             .onChange(of: busy) { _, active in
                 if !active { consumeIncomingFile() }
             }
-            .onChange(of: connection.endpoint?.serial) { _, _ in
+            .onChange(of: connection.selectedPrinterSerial) { _, _ in
                 assignments.removeAll()
             }
         }
@@ -343,11 +391,13 @@ private struct ImportView: View {
     }
 
     private func filamentSection(types: [String], indices: [Int]) -> some View {
-        Section(L("Filament en AMS")) {
+        let slots = connection.status?.amsSlots ?? []
+        let matchingSlots = slots.map { "\($0.id):\($0.material)" }
+        let requestedMaterials = indices.map { "\($0):\(types.indices.contains($0) ? types[$0] : "")" }
+        return Section(L("Filament en AMS")) {
             if indices.isEmpty {
                 Text(L("Geen filamentprofielen gevonden.")).foregroundStyle(.secondary)
             } else {
-                let slots = connection.status?.amsSlots ?? []
                 let allowsExternal = indices == [0]
                 if !slots.isEmpty || allowsExternal {
                     ForEach(indices, id: \.self) { index in
@@ -361,7 +411,62 @@ private struct ImportView: View {
                 }
             }
         }
+        .onChange(of: [matchingSlots, requestedMaterials], initial: true) {
+            AMSAssignmentPicker.suggest(types: types, indices: indices, slots: slots, assignments: &assignments)
+        }
         .disabled(busy)
+    }
+
+    @ViewBuilder
+    private func projectFilamentSection(_ project: PrintProject) -> some View {
+        if let machine = GeometryMachine.all.first(where: { $0.name == project.nozzleProfile }),
+           !project.filamentTypes.isEmpty {
+            let presets = GeometryMaterial.choices(for: machine)
+            if !presets.isEmpty {
+                Section(L("Filamentprofielen")) {
+                    ForEach(project.filamentTypes.indices, id: \.self) { index in
+                        let label = String(format: L("Filament %@ %@"), String(index + 1), project.filamentTypes[index])
+                        Picker(label, selection: Binding(
+                            get: { filamentOverrides[index]?.name ?? "" },
+                            set: { name in
+                                filamentOverrides[index] = presets.first { $0.name == name }
+                                assignments[index] = nil
+                                generated = nil
+                                error = nil
+                            }
+                        )) {
+                            Text(L("Projectprofiel behouden")).tag("")
+                            ForEach(presets) { preset in Text(preset.title).tag(preset.name) }
+                        }
+                    }
+                }
+                .disabled(busy)
+            }
+        }
+    }
+
+    private func partSelection(plateID: String, names: [String]) -> some View {
+        let excluded = excludedParts[plateID] ?? []
+        return DisclosureGroup(L("Onderdelen kiezen")) {
+            ForEach(names.indices, id: \.self) { index in
+                Toggle(names[index], isOn: Binding(
+                    get: { !(excludedParts[plateID] ?? []).contains(index) },
+                    set: { included in
+                        var selection = excludedParts[plateID] ?? []
+                        if included {
+                            selection.remove(index)
+                        } else {
+                            guard selection.count < names.count - 1 else { return }
+                            selection.insert(index)
+                        }
+                        excludedParts[plateID] = selection
+                        generated = nil
+                        error = nil
+                    }
+                ))
+                .disabled(busy || (!excluded.contains(index) && excluded.count == names.count - 1))
+            }
+        }
     }
 
     private func platePicker(_ project: PrintProject) -> some View {
@@ -422,7 +527,7 @@ private struct ImportView: View {
 
             let existing = renderedPlate
             let preview: ProjectPlateRender?
-            if existing?.id == plate.id, layouts[plate.id] == nil {
+            if existing?.id == plate.id, existing?.excluded.isEmpty == true, layouts[plate.id] == nil {
                 preview = existing?.preview
             } else {
                 preview = try? await Self.loadPreview(projectURL, index: plate.engineIndex, mode: .original)
@@ -442,15 +547,20 @@ private struct ImportView: View {
         else { return }
         let requestID = projectID
         let mode = layouts[plate.id]?.mode.bridge ?? .original
+        let excluded = excludedParts[plate.id] ?? []
         let profile = geometryProfile ?? (project.requiresGeometryProfile ? Self.previewProfile : nil)
         if project.requiresGeometryProfile, profile == nil { return }
         do {
             let preview = try await Self.loadPreview(projectURL, index: plate.engineIndex, mode: mode,
-                                                     geometryProfile: profile)
+                                                     geometryProfile: profile, excluded: excluded)
             guard !Task.isCancelled, !placing, projectID == requestID, selectedPlate == plate.id,
-                  mode == (layouts[plate.id]?.mode.bridge ?? .original) else { return }
-            renderedPlate = (plate.id, preview)
-            if mode == .original, project.previews[plate.id] == nil {
+                  mode == (layouts[plate.id]?.mode.bridge ?? .original),
+                  excluded == (excludedParts[plate.id] ?? []) else { return }
+            renderedPlate = (plate.id, preview, excluded)
+            if let placement = layouts[plate.id]?.mode {
+                layouts[plate.id] = (placement, preview.layout)
+            }
+            if mode == .original, excluded.isEmpty, project.previews[plate.id] == nil {
                 plateOutlines[plate.id] = preview.layout
             }
         } catch {
@@ -461,7 +571,7 @@ private struct ImportView: View {
 
     nonisolated private static func loadPreview(
         _ projectURL: URL, index: Int, mode: OrcaPlacementMode, geometryProfile: GeometrySliceProfile? = nil,
-        includeMesh: Bool = true
+        excluded: Set<Int> = [], includeMesh: Bool = true
     ) async throws -> ProjectPlateRender {
         guard let profiles = Bundle.main.resourceURL?.appendingPathComponent("OrcaProfiles")
         else { throw CocoaError(.fileNoSuchFile) }
@@ -470,7 +580,7 @@ private struct ImportView: View {
             let data = FileManager.default.temporaryDirectory.appendingPathComponent("PrintLANPreview", isDirectory: true)
             try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
             return try Self.renderPlate(projectURL, index: index, mode: mode, geometryProfile: geometryProfile,
-                                        includeMesh: includeMesh, resources: profiles, data: data)
+                                        excluded: excluded, includeMesh: includeMesh, resources: profiles, data: data)
         }
         return try await withTaskCancellationHandler {
             try await worker.value
@@ -481,12 +591,13 @@ private struct ImportView: View {
 
     nonisolated private static func renderPlate(
         _ projectURL: URL, index: Int, mode: OrcaPlacementMode, geometryProfile: GeometrySliceProfile?,
-        includeMesh: Bool = true, resources: URL, data: URL
+        excluded: Set<Int> = [], includeMesh: Bool = true, resources: URL, data: URL
     ) throws -> ProjectPlateRender {
         let accessing = projectURL.startAccessingSecurityScopedResource()
         defer { if accessing { projectURL.stopAccessingSecurityScopedResource() } }
         let preview = try OrcaBridge.preview(project: projectURL, plateIndex: index, geometryProfile: geometryProfile?.bridge,
-                                             placement: mode, includeMesh: includeMesh, resources: resources, data: data)
+                                             placement: mode, excludedObjects: excluded.sorted().map { NSNumber(value: $0) },
+                                             includeMesh: includeMesh, resources: resources, data: data)
         let layout = try JSONDecoder().decode(ProjectPlateLayout.self, from: preview.layoutJSON)
         return ProjectPlateRender(layout: layout, positions: preview.positions, normals: preview.normals)
     }
@@ -517,8 +628,9 @@ private struct ImportView: View {
                 )
                 .font(.subheadline)
                 .foregroundStyle(saved.preview.fits ? Color.secondary : Color.red)
-            } else if renderedPlate?.preview.layout.fits == false, project.requiresGeometryProfile {
-                Label(L("De onderdelen passen niet samen op de bouwplaat."), systemImage: "exclamationmark.triangle")
+            } else if renderedPlate?.id == selectedPlate, renderedPlate?.preview.layout.fits == false {
+                Label(L("Gebruik ‘Zorg dat alles op het bed ligt’ of pas de indeling aan voordat je slicet."),
+                      systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.red)
             } else {
                 Text(L(project.requiresGeometryProfile ? "Model op de gekozen bouwplaat" : "Oorspronkelijke indeling uit het 3MF-bestand"))
@@ -527,6 +639,9 @@ private struct ImportView: View {
             }
             if placing {
                 ProgressView(L("Onderdelen plaatsen…"))
+            }
+            if let renderedPlate, renderedPlate.id == selectedPlate, renderedPlate.preview.layout.partNames.count > 1 {
+                partSelection(plateID: selectedPlate, names: renderedPlate.preview.layout.partNames)
             }
             if canPlace && OrcaBridge.isAvailable {
                 ForEach(ProjectPlacement.allCases) { mode in
@@ -583,6 +698,7 @@ private struct ImportView: View {
         selectedPlate = ""
         generated = nil
         error = nil
+        cacheNotice = nil
         resetProjectOptions()
     }
 
@@ -590,13 +706,18 @@ private struct ImportView: View {
         printOptions = nil
         assignments = [:]
         layouts = [:]
+        excludedParts = [:]
+        filamentOverrides = [:]
         plateOutlines = [:]
         plateThumbnails = [:]
         selectGeometryMachine(nil)
     }
 
     private func sendToPrinter(_ job: PrinterJob) {
-        prepareJob(job, printOptions, assignments)
+        var choices = assignments
+        AMSAssignmentPicker.suggest(types: job.filamentTypes, indices: job.usedFilaments,
+                                    slots: connection.status?.amsSlots ?? [], assignments: &choices)
+        prepareJob(job, printOptions, choices.filter { job.usedFilaments.contains($0.key) })
     }
 
     private func place(_ mode: ProjectPlacement) {
@@ -606,6 +727,7 @@ private struct ImportView: View {
         else { return }
         let requestID = projectID
         let profile = geometryProfile
+        let excluded = excludedParts[plate.id] ?? []
         placing = true
         error = nil
         Task {
@@ -613,7 +735,8 @@ private struct ImportView: View {
                 Result {
                     let engine = try Self.prepareEngine(profiles: profiles)
                     return try Self.renderPlate(projectURL, index: plate.engineIndex, mode: mode.bridge,
-                                                geometryProfile: profile, resources: engine.resources, data: engine.data)
+                                                geometryProfile: profile, excluded: excluded,
+                                                resources: engine.resources, data: engine.data)
                 }
             }.value
             placing = false
@@ -621,7 +744,7 @@ private struct ImportView: View {
             switch result {
             case .success(let preview):
                 layouts[plate.id] = (mode, preview.layout)
-                renderedPlate = (plate.id, preview)
+                renderedPlate = (plate.id, preview, excluded)
                 generated = nil
             case .failure(let failure):
                 error = L(failure.localizedDescription)
@@ -635,7 +758,7 @@ private struct ImportView: View {
         open(url)
     }
 
-    private func open(_ url: URL) {
+    private func open(_ url: URL, saved: Bool = false) {
         guard !slicing, !placing else { return }
         importTask?.cancel()
         error = nil
@@ -643,11 +766,25 @@ private struct ImportView: View {
             let result = await Task.detached(priority: .userInitiated) {
                 Result { try Self.importFile(url) }
             }.value
+            var source = url
+            var cacheNotice: String?
+            if !Task.isCancelled, !saved, case .success = result {
+                do {
+                    if let copy = try await ImportCache.shared.store(url) {
+                        source = copy
+                    } else {
+                        cacheNotice = L("Dit bestand is groter dan 500 MB en wordt niet bewaard.")
+                    }
+                } catch {
+                    cacheNotice = L("Het model kon niet worden bewaard.")
+                }
+            }
             guard !Task.isCancelled else {
                 if case .success(.job(let job)) = result { try? FileManager.default.removeItem(at: job.file) }
                 return
             }
             importTask = nil
+            self.cacheNotice = cacheNotice
             switch result {
             case .success(.project(let imported)):
                 resetProjectOptions()
@@ -658,7 +795,7 @@ private struct ImportView: View {
                 if imported.requiresGeometryProfile {
                     selectGeometryMachine(GeometryMachine.all.first { $0.printer_model == pairedModel && $0.nozzle_diameter.allSatisfy { $0 == "0.4" } })
                 }
-                projectURL = url
+                projectURL = source
                 generated = nil
                 importedJob = nil
             case .success(.job(let job)):
@@ -675,6 +812,99 @@ private struct ImportView: View {
         }
     }
 
+    private func loadSavedModels() async {
+        let files = try? await ImportCache.shared.files()
+        guard !Task.isCancelled else { return }
+        savedModels = files ?? []
+    }
+
+    private actor ImportCache {
+        static let shared = ImportCache()
+        private let limit: Int64 = 500_000_000
+
+        private struct Entry {
+            let folder: URL
+            let file: URL
+            let added: Date
+            let size: Int64
+        }
+
+        func files() throws -> [URL] {
+            let entries = try entries(in: library())
+            return try evictOldest(in: entries, keepingAtMost: limit).reversed().map(\.file)
+        }
+
+        func store(_ url: URL) throws -> URL? {
+            try Task.checkCancellation()
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true, let size = values.fileSize else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            guard size <= limit else { return nil }
+
+            let files = FileManager.default
+            let library = try library()
+            let id = UUID().uuidString
+            let staging = files.temporaryDirectory.appendingPathComponent("MadakeImport-" + id, isDirectory: true)
+            let folder = library.appendingPathComponent(id, isDirectory: true)
+            let name = url.lastPathComponent
+            let stagedFile = staging.appendingPathComponent(name)
+            try files.createDirectory(at: staging, withIntermediateDirectories: false)
+            defer { try? files.removeItem(at: staging) }
+            try files.copyItem(at: url, to: stagedFile)
+            try Task.checkCancellation()
+
+            let stagedValues = try stagedFile.resourceValues(forKeys: [.fileSizeKey])
+            guard let copiedSize = stagedValues.fileSize else { throw CocoaError(.fileReadUnknown) }
+            guard copiedSize <= limit else { return nil }
+            _ = try evictOldest(in: entries(in: library), keepingAtMost: limit - Int64(copiedSize))
+            try files.moveItem(at: staging, to: folder)
+            return folder.appendingPathComponent(name)
+        }
+
+        private func library() throws -> URL {
+            let files = FileManager.default
+            var folder = try files.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                       appropriateFor: nil, create: true)
+                .appendingPathComponent("SavedModels", isDirectory: true)
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? folder.setResourceValues(values)
+            return folder
+        }
+
+        private func entries(in library: URL) throws -> [Entry] {
+            let files = FileManager.default
+            let folders = try files.contentsOfDirectory(at: library, includingPropertiesForKeys: [.creationDateKey],
+                                                         options: .skipsHiddenFiles)
+            return try folders.compactMap { folder in
+                guard UUID(uuidString: folder.lastPathComponent) != nil else { return nil }
+                let contents = try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])
+                guard let file = contents.first, contents.count == 1,
+                      let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return nil }
+                let added = try folder.resourceValues(forKeys: [.creationDateKey]).creationDate ?? .distantPast
+                return Entry(folder: folder, file: file, added: added, size: Int64(size))
+            }.sorted {
+                $0.added == $1.added ? $0.folder.path < $1.folder.path : $0.added < $1.added
+            }
+        }
+
+        private func evictOldest(in entries: [Entry], keepingAtMost capacity: Int64) throws -> ArraySlice<Entry> {
+            var total = entries.reduce(Int64(0)) { $0 + $1.size }
+            var remaining = entries[...]
+            while total > capacity, let oldest = remaining.first {
+                try FileManager.default.removeItem(at: oldest.folder)
+                total -= oldest.size
+                remaining = remaining.dropFirst()
+            }
+            return remaining
+        }
+    }
+
     private func slice() {
         guard !busy, canSlice,
               let projectURL, let project,
@@ -684,6 +914,8 @@ private struct ImportView: View {
 
         let placement = layouts[selectedPlate]?.mode.bridge ?? .original
         let profile = geometryProfile
+        let excluded = excludedParts[plate.id] ?? []
+        let filamentPresets = filamentOverrides.mapValues(\.name)
         let requestID = projectID
         slicing = true
         error = nil
@@ -691,7 +923,8 @@ private struct ImportView: View {
             let result = await Task.detached(priority: .userInitiated) {
                 Result {
                     try Self.slice(projectURL, plateIndex: plate.engineIndex, placement: placement,
-                                   geometryProfile: profile, profiles: profiles, name: plate.name,
+                                   geometryProfile: profile, excluded: excluded, filamentPresets: filamentPresets,
+                                   profiles: profiles, name: plate.name,
                                    producePackage: profile != nil || project.printerModel?.hasPrefix("Bambu Lab ") == true)
                 }
             }.value
@@ -755,6 +988,7 @@ private struct ImportView: View {
 
     nonisolated private static func slice(
         _ projectURL: URL, plateIndex: Int, placement: OrcaPlacementMode, geometryProfile: GeometrySliceProfile?,
+        excluded: Set<Int>, filamentPresets: [Int: String],
         profiles: URL, name: String, producePackage: Bool
     ) throws -> SliceOutput {
         let accessing = projectURL.startAccessingSecurityScopedResource()
@@ -766,7 +1000,9 @@ private struct ImportView: View {
         var packagingFailure: String?
         do {
             try OrcaBridge.slice(project: projectURL, plateIndex: plateIndex, geometryProfile: geometryProfile?.bridge,
-                                 placement: placement, resources: resources,
+                                 placement: placement, excludedObjects: excluded.sorted().map { NSNumber(value: $0) },
+                                 filamentPresets: Dictionary(uniqueKeysWithValues: filamentPresets.map { (NSNumber(value: $0.key), $0.value) }),
+                                 resources: resources,
                                  data: data, output: output, package: package)
         } catch {
             guard files.fileExists(atPath: output.path), package != nil else { throw error }
@@ -779,6 +1015,7 @@ private struct ImportView: View {
             return SliceOutput(gcode: output, job: nil, packageError: packagingFailure)
         }
         do {
+            try PrinterJob.completeExportMetadata(at: package, profiles: profiles)
             return SliceOutput(gcode: output, job: try PrinterJob(file: package, name: name), packageError: nil)
         } catch {
             try? files.removeItem(at: package)
@@ -842,6 +1079,7 @@ private struct ProjectPlateLayout: Decodable, Sendable {
     let bed: [[Double]]
     let excluded: [[[Double]]]
     let objects: [[[Double]]]
+    let partNames: [String]
     let fits: Bool
     let plateFilaments: [Int]
     let meshFilaments: [Int]

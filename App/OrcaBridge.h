@@ -36,22 +36,25 @@ typedef NS_ENUM(NSInteger, OrcaPlacementMode) {
                                     plateIndex:(NSInteger)plateIndex
                                 geometryProfile:(nullable OrcaGeometryProfile *)geometryProfile
                                      placement:(OrcaPlacementMode)placement
+                                excludedObjects:(NSArray<NSNumber *> *)excludedObjects
                                    includeMesh:(BOOL)includeMesh
                                      resources:(NSURL *)resources
                                           data:(NSURL *)data
                                          error:(NSError **)error
-    NS_SWIFT_NAME(preview(project:plateIndex:geometryProfile:placement:includeMesh:resources:data:));
+    NS_SWIFT_NAME(preview(project:plateIndex:geometryProfile:placement:excludedObjects:includeMesh:resources:data:));
 
 + (BOOL)sliceProject:(NSURL *)project
           plateIndex:(NSInteger)plateIndex
      geometryProfile:(nullable OrcaGeometryProfile *)geometryProfile
            placement:(OrcaPlacementMode)placement
+      excludedObjects:(NSArray<NSNumber *> *)excludedObjects
+      filamentPresets:(NSDictionary<NSNumber *, NSString *> *)filamentPresets
            resources:(NSURL *)resources
                 data:(NSURL *)data
               output:(NSURL *)output
              package:(nullable NSURL *)package
                error:(NSError **)error
-    NS_SWIFT_NAME(slice(project:plateIndex:geometryProfile:placement:resources:data:output:package:));
+    NS_SWIFT_NAME(slice(project:plateIndex:geometryProfile:placement:excludedObjects:filamentPresets:resources:data:output:package:));
 
 @end
 

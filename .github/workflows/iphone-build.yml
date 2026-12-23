@@ -2,6 +2,10 @@ name: Build Madake for iPhone
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/iphone-build.yml
 
 permissions:
   contents: read
@@ -20,12 +24,30 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install build tools
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/madake-tools"
+          cd "$RUNNER_TEMP/madake-tools"
+          cmake_release=https://github.com/Kitware/CMake/releases/download/v4.3.3
+          cmake_archive=cmake-4.3.3-macos-universal.tar.gz
+          curl --fail --location --retry 4 --remote-name "$cmake_release/$cmake_archive"
+          curl --fail --location --retry 4 "$cmake_release/cmake-4.3.3-SHA-256.txt" \
+            | awk -v name="$cmake_archive" '$2 == name' | shasum -a 256 -c
+          tar -xzf "$cmake_archive" --strip-components 1
+          echo "$RUNNER_TEMP/madake-tools/CMake.app/Contents/bin" >> "$GITHUB_PATH"
+          if ! command -v makeinfo >/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install texinfo
+            echo "$(brew --prefix texinfo)/bin" >> "$GITHUB_PATH"
+          fi
+
       - name: Check the toolchain and fetch Orca Mobile
         shell: bash
         run: |
           xcodebuild -version
           cmake --version
           ninja --version
+          makeinfo --version
           source Scripts/orca-source.env
           git init "$RUNNER_TEMP/madake-orca"
           git -C "$RUNNER_TEMP/madake-orca" fetch --depth 1 "$ORCA_REPOSITORY" "$ORCA_REVISION"
@@ -39,6 +61,18 @@ jobs:
             ${{ runner.temp }}/madake-orca/build/ios-xcframework/OrcaCore.xcframework
             ${{ runner.temp }}/madake-orca/deps/DL_CACHE
           key: orca-${{ runner.arch }}-xcode-27B52-${{ hashFiles('Scripts/orca-*.patch', 'Scripts/orca-source.env', 'Scripts/build-orca.sh', '.github/workflows/iphone-build.yml') }}
+
+      - name: Seed the Orca source downloads
+        if: steps.orca-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          bundle="$RUNNER_TEMP/madake-native-inputs.tar.gz"
+          curl --fail --location --retry 4 --output "$bundle" \
+            https://github.com/vandalon/madake-slicer/releases/download/v0.1.0-build.73/MadakeSlicer-0.1.0-build.73-source.tar.gz
+          printf '%s  %s\n' fca33283059e1cb41eb3f1b1463f40ae83dfb23e8a4852f81ffa5bacbe0f6a83 "$bundle" | shasum -a 256 -c
+          tar -xzf "$bundle" -C "$RUNNER_TEMP/madake-orca" --strip-components 2 \
+            MadakeSlicer-source/OrcaMobile/deps/DL_CACHE
+          rm "$bundle"
 
       - name: Prepare the native libraries
         shell: bash

@@ -4,8 +4,8 @@ import ImageIO
 import Foundation
 import ZIPFoundation
 
-struct PrinterJob: Identifiable {
-    struct Part: Identifiable, Decodable {
+struct PrinterJob: Identifiable, Sendable {
+    struct Part: Identifiable, Decodable, Sendable {
         let id: Int
         let name: String?
 
@@ -178,10 +178,7 @@ struct PrinterJob: Identifiable {
             throw JobError.missingProfile
         }
 
-        let plates = archive.filter {
-            $0.type == .file && $0.uncompressedSize > 0 &&
-                $0.path.range(of: #"^Metadata/plate_[1-9][0-9]*\.gcode$"#, options: .regularExpression) != nil
-        }
+        let plates = Self.slicedPlates(in: archive)
         guard plates.count == 1, let plate = plates.first else {
             throw JobError.singlePlateRequired
         }
@@ -216,10 +213,7 @@ struct PrinterJob: Identifiable {
 
     static func readActivePlate(file: URL, reportedPlate: String?) throws -> ActivePlate? {
         let archive = try Archive(url: file, accessMode: .read)
-        let plates = archive.filter {
-            $0.type == .file && $0.uncompressedSize > 0 &&
-                $0.path.range(of: #"^Metadata/plate_[1-9][0-9]*\.gcode$"#, options: .regularExpression) != nil
-        }
+        let plates = slicedPlates(in: archive)
         let plate = if let reportedPlate {
             plates.first { $0.path == reportedPlate }
         } else {
@@ -229,12 +223,78 @@ struct PrinterJob: Identifiable {
         return readPlate(archive: archive, platePath: plate.path)
     }
 
+    static func savedThumbnail(file: URL) throws -> CGImage? {
+        let archive = try Archive(url: file, accessMode: .read)
+        let plates = slicedPlates(in: archive)
+        guard let plate = plates.first else { return nil }
+        let number = plate.path.dropFirst("Metadata/plate_".count).dropLast(".gcode".count)
+        let candidates = ["Metadata/plate_\(number).png", "Metadata/top_\(number).png"]
+        for path in candidates {
+            guard let png = readMetadata(archive, path: path),
+                  let source = CGImageSourceCreateWithData(png as CFData, nil) else { continue }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 160
+            ]
+            if let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return image
+            }
+        }
+        return nil
+    }
+
+    static func completeExportMetadata(at file: URL, profiles: URL) throws {
+        let archive = try Archive(url: file, accessMode: .update)
+        let path = "Metadata/slice_info.config"
+        let marker = #"key="printer_model_id" value="""#
+        guard let entry = archive[path], let data = readMetadata(archive, path: path),
+              let xml = String(data: data, encoding: .utf8) else { throw JobError.missingProfile }
+        guard xml.contains(marker) else { return }
+
+        guard let settings = readMetadata(archive, path: "Metadata/project_settings.config"),
+              let model = try JSONDecoder().decode(Profile.self, from: settings).printer_model,
+              model.hasPrefix("Bambu Lab "), !model.contains("/"), !model.contains("\\") else {
+            throw JobError.missingProfile
+        }
+        let preset = profiles.appendingPathComponent("profiles/BBL/machine", isDirectory: true)
+            .appendingPathComponent(model).appendingPathExtension("json")
+        let modelID = try JSONDecoder().decode(PrinterModelPreset.self, from: Data(contentsOf: preset)).model_id
+        guard modelID.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil
+        else { throw JobError.missingProfile }
+        let updated = Data(xml.replacingOccurrences(of: marker,
+                                                   with: #"key="printer_model_id" value="\#(modelID)""#).utf8)
+
+        // The mobile exporter leaves this field blank. The desktop exporter writes the vendor model ID.
+        try archive.remove(entry)
+        try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(updated.count),
+                             compressionMethod: .deflate) { position, size in
+            let start = Int(position)
+            return updated.subdata(in: start..<(start + size))
+        }
+    }
+
+    private struct PrinterModelPreset: Decodable {
+        let model_id: String
+    }
+
+    private static func slicedPlates(in archive: Archive) -> [Entry] {
+        archive.filter {
+            $0.type == .file && $0.uncompressedSize > 0 &&
+                $0.path.range(of: #"^Metadata/plate_[1-9][0-9]*\.gcode$"#, options: .regularExpression) != nil
+        }
+    }
+
     private static func readPlate(archive: Archive, platePath: String) -> ActivePlate {
         let parts = readParts(archive: archive, platePath: platePath)
         let number = platePath.dropFirst("Metadata/plate_".count).dropLast(".gcode".count)
         let mask = readMetadata(archive, path: "Metadata/pick_\(number).png")
             .flatMap { PlateMask(png: $0, ids: Set(parts.map(\.id))) }
-        let preview = mask == nil ? readMetadata(archive, path: "Metadata/top_\(number).png") : nil
+        let preview: Data? = if mask == nil {
+            readMetadata(archive, path: "Metadata/top_\(number).png") ??
+                readMetadata(archive, path: "Metadata/plate_\(number).png")
+        } else {
+            nil
+        }
         return ActivePlate(parts: parts, mask: mask, preview: preview)
     }
 
@@ -309,7 +369,7 @@ struct PrinterJob: Identifiable {
         }
     }
 
-    private enum JobError: LocalizedError {
+    enum JobError: LocalizedError {
         case missingProfile, singlePlateRequired
 
         var errorDescription: String? {

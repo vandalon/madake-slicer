@@ -100,6 +100,29 @@ static curl_slist *configureTransfer(CURL *transfer, NSString *path, NSString *h
                  ca:(NSURL *)ca
            progress:(NSProgress *)progress
               error:(NSError **)error {
+    return [self fetchPath:path listing:NO to:file host:host serial:serial code:code ca:ca progress:progress error:error];
+}
+
++ (BOOL)listDirectory:(NSString *)path
+                   to:(NSURL *)file
+                 host:(NSString *)host
+               serial:(NSString *)serial
+                 code:(NSString *)code
+                   ca:(NSURL *)ca
+             progress:(NSProgress *)progress
+                error:(NSError **)error {
+    return [self fetchPath:path listing:YES to:file host:host serial:serial code:code ca:ca progress:progress error:error];
+}
+
++ (BOOL)fetchPath:(NSString *)path
+          listing:(BOOL)listing
+               to:(NSURL *)file
+             host:(NSString *)host
+           serial:(NSString *)serial
+             code:(NSString *)code
+               ca:(NSURL *)ca
+         progress:(NSProgress *)progress
+            error:(NSError **)error {
     NSInteger failureCode = 2;
 #if PRINTLAN_FTPS
     NSURLComponents *parts = [[NSURLComponents alloc] init];
@@ -110,13 +133,16 @@ static curl_slist *configureTransfer(CURL *transfer, NSString *path, NSString *h
         curl_slist *routes = configureTransfer(transfer, parts.percentEncodedPath, host, serial, code, ca);
         curl_easy_setopt(transfer, CURLOPT_CONNECTTIMEOUT, 5L);
         curl_easy_setopt(transfer, CURLOPT_TIMEOUT, 20L);
-        curl_easy_setopt(transfer, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)(128 * 1024 * 1024));
+        if (listing) curl_easy_setopt(transfer, CURLOPT_DIRLISTONLY, 1L);
+        const curl_off_t limit = listing ? 1024 * 1024 : 128 * 1024 * 1024;
+        curl_easy_setopt(transfer, CURLOPT_MAXFILESIZE_LARGE, limit);
         curl_easy_setopt(transfer, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(transfer, CURLOPT_XFERINFOFUNCTION, +[](void *context, curl_off_t, curl_off_t received,
                                                                  curl_off_t, curl_off_t) -> int {
             NSProgress *progress = (__bridge NSProgress *)context;
-            return progress.cancelled || received > 128 * 1024 * 1024;
+            return progress.cancelled || received > progress.totalUnitCount;
         });
+        progress.totalUnitCount = limit;
         curl_easy_setopt(transfer, CURLOPT_XFERINFODATA, (__bridge void *)progress);
         curl_easy_setopt(transfer, CURLOPT_WRITEDATA, output);
         CURLcode result = routes ? curl_easy_perform(transfer) : CURLE_OUT_OF_MEMORY;

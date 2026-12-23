@@ -43,6 +43,18 @@ static Session::PlacementMode nativePlacement(OrcaPlacementMode mode) {
     return Session::PlacementMode::Original;
 }
 
+static void excludeObjects(Session& session, const std::vector<Slic3r::Mobile::ObjectInfo>& objects,
+                           NSArray<NSNumber *> *excludedObjects) {
+    if (excludedObjects.count == 0) return;
+    if (excludedObjects.count >= objects.size())
+        throw std::runtime_error("Laat minstens één onderdeel op de bouwplaat staan.");
+    for (NSNumber *number in excludedObjects) {
+        const auto index = number.unsignedIntegerValue;
+        if (index >= objects.size() || !session.remove_object(objects[index].id))
+            throw std::runtime_error("Orca kan een weggelaten onderdeel niet vinden.");
+    }
+}
+
 static NSArray *serializeContour(const Session::PlateLayout::Contour& contour) {
     NSMutableArray *points = [NSMutableArray arrayWithCapacity:contour.size()];
     for (const auto& point : contour)
@@ -95,6 +107,7 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
                             plateIndex:(NSInteger)plateIndex
                         geometryProfile:(OrcaGeometryProfile *)geometryProfile
                              placement:(OrcaPlacementMode)placement
+                        excludedObjects:(NSArray<NSNumber *> *)excludedObjects
                            includeMesh:(BOOL)includeMesh
                              resources:(NSURL *)resources
                                   data:(NSURL *)data
@@ -107,6 +120,12 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
             set_directories(resources.fileSystemRepresentation, data.fileSystemRepresentation);
             Session session;
             openPlate(session, project, plateIndex, geometryProfile);
+            const auto importedObjects = session.objects();
+            NSMutableArray<NSString *> *partNames = [NSMutableArray arrayWithCapacity:importedObjects.size()];
+            for (const auto& object : importedObjects) {
+                [partNames addObject:[NSString stringWithUTF8String:object.name.c_str()] ?: @""];
+            }
+            excludeObjects(session, importedObjects, excludedObjects);
             const auto mode = geometryProfile && placement == OrcaPlacementModeOriginal
                 ? Session::PlacementMode::FitOnBed : nativePlacement(placement);
             const auto layout = session.place_current_plate(mode);
@@ -144,6 +163,7 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
                 @"bed": serializeContour(layout.bed),
                 @"excluded": serializeContours(layout.excluded),
                 @"objects": serializeContours(layout.objects),
+                @"partNames": partNames,
                 @"fits": @(layout.fits),
                 @"plateFilaments": plateFilaments,
                 @"meshFilaments": meshFilaments
@@ -170,6 +190,8 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
           plateIndex:(NSInteger)plateIndex
      geometryProfile:(OrcaGeometryProfile *)geometryProfile
            placement:(OrcaPlacementMode)placement
+      excludedObjects:(NSArray<NSNumber *> *)excludedObjects
+      filamentPresets:(NSDictionary<NSNumber *, NSString *> *)filamentPresets
            resources:(NSURL *)resources
                 data:(NSURL *)data
               output:(NSURL *)output
@@ -183,9 +205,14 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
             set_directories(resources.fileSystemRepresentation, data.fileSystemRepresentation);
             Session session;
             openPlate(session, project, plateIndex, geometryProfile);
+            excludeObjects(session, session.objects(), excludedObjects);
+            for (NSNumber *slot in filamentPresets) {
+                if (!session.select_filament(slot.unsignedIntegerValue, filamentPresets[slot].UTF8String))
+                    throw std::runtime_error("Orca kon het gekozen filamentprofiel niet laden.");
+            }
             const auto mode = geometryProfile && placement == OrcaPlacementModeOriginal
                 ? Session::PlacementMode::FitOnBed : nativePlacement(placement);
-            if (mode != Session::PlacementMode::Original && !session.place_current_plate(mode).fits) {
+            if (!session.place_current_plate(mode).fits) {
                 throw std::runtime_error("De onderdelen passen niet samen op de bouwplaat.");
             }
 

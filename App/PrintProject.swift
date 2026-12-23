@@ -12,6 +12,7 @@ struct PrintProject: Sendable {
 
     let name: String
     let printerModel: String?
+    let nozzleProfile: String?
     let filamentTypes: [String]
     let filamentColors: [String]
     let plates: [Plate]
@@ -73,6 +74,7 @@ struct PrintProject: Sendable {
             }
         }
         self.init(name: url.lastPathComponent, printerModel: printerSettings?.printer_model,
+                  nozzleProfile: printerSettings?.printer_settings_id,
                   filamentTypes: printerSettings?.filament_type ?? [],
                   filamentColors: printerSettings?.filamentColors ?? [], plates: plates,
                   previews: previews, requiresGeometryProfile: false)
@@ -81,14 +83,15 @@ struct PrintProject: Sendable {
     private init(geometryAt url: URL) {
         let plate = Plate(id: "1", name: url.deletingPathExtension().lastPathComponent,
                           engineIndex: 0, partNames: [], previewPaths: [])
-        self.init(name: url.lastPathComponent, printerModel: nil, filamentTypes: [], filamentColors: [],
+        self.init(name: url.lastPathComponent, printerModel: nil, nozzleProfile: nil, filamentTypes: [], filamentColors: [],
                   plates: [plate], previews: [:], requiresGeometryProfile: true)
     }
 
-    private init(name: String, printerModel: String?, filamentTypes: [String], filamentColors: [String], plates: [Plate],
+    private init(name: String, printerModel: String?, nozzleProfile: String?, filamentTypes: [String], filamentColors: [String], plates: [Plate],
                  previews: [String: Data], requiresGeometryProfile: Bool) {
         self.name = name
         self.printerModel = printerModel
+        self.nozzleProfile = nozzleProfile
         self.filamentTypes = filamentTypes
         self.filamentColors = filamentColors
         self.plates = plates
@@ -107,18 +110,20 @@ struct PrintProject: Sendable {
 
     private struct PrinterSettings: Decodable {
         let printer_model: String?
+        let printer_settings_id: String?
         let filament_type: [String]?
         let filamentColors: [String]?
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             printer_model = try? values.decode(String.self, forKey: .printer_model)
+            printer_settings_id = try? values.decode(String.self, forKey: .printer_settings_id)
             filament_type = try? values.decode([String].self, forKey: .filament_type)
             filamentColors = (try? values.decode([String].self, forKey: .filament_colour))
                 ?? (try? values.decode([String].self, forKey: .filament_color))
         }
 
-        private enum CodingKeys: String, CodingKey { case printer_model, filament_type, filament_colour, filament_color }
+        private enum CodingKeys: String, CodingKey { case printer_model, printer_settings_id, filament_type, filament_colour, filament_color }
     }
 
     private enum ImportError: LocalizedError {

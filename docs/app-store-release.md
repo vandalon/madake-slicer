@@ -23,6 +23,8 @@ open PrintLAN.xcodeproj
 
 To rebuild with a modified static library, edit its sources and rebuild the dependency and Orca core before opening the Xcode project. The resulting `OrcaCore.xcframework` is linked into Madake. Use your own Apple signing identity to install the modified app on your device. Check the linked dependency's own license and verify this rebuild from the published archive before distribution.
 
+Build 73 was verified by rebuilding the native dependencies, Orca and the transfer libraries from the published source inputs, then linking the iPhone app against the rebuilt libraries with Xcode 27.2. A separate verification rebuilt libnoise with a marker in `noisegen.cpp` and confirmed that the modified object was linked into the iPhone executable. The published IPA was built with the unchanged library.
+
 ## Distribution terms
 
 The combined app and statically linked Orca core use AGPLv3. Publish the exact corresponding source with each distributed binary. Keep the binary build number and source archive together on the public release page. Set `MADAKE_SOURCE_URL` to that page and verify the link in the built app. Label the separate `.ipa` as unsigned. To install it, use a signing and provisioning method supported for your device.

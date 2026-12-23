@@ -34,6 +34,7 @@ struct PrinterDiagnostic: Identifiable, Codable, Equatable {
 
     var id: String { code }
     var isCommandVerificationFailure: Bool { isHMS && code == "0500050000010007" }
+    var isInvalidSliceAlert: Bool { isHMS && code == "0300400000020003" }
 
     var isForeignObjectAlert: Bool {
         switch code {
@@ -75,6 +76,32 @@ struct PrinterDiagnosticLogEntry: Identifiable, Codable {
         id = UUID()
         self.diagnostic = diagnostic
         self.firstSeen = firstSeen
+    }
+}
+
+struct PrinterFailureLogEntry: Identifiable, Codable {
+    let id: UUID
+    var jobID: String?
+    var filename: String?
+    let firstSeen: Date
+    let stage: Int?
+    var fault: PrinterDiagnostic?
+    var relatedErrors: [PrinterDiagnostic]
+    var dismissed = false
+
+    init(jobID: String?, filename: String?, stage: Int?, fault: PrinterDiagnostic?, relatedErrors: [PrinterDiagnostic]) {
+        id = UUID()
+        self.jobID = jobID
+        self.filename = filename
+        firstSeen = Date()
+        self.stage = stage
+        self.fault = fault
+        self.relatedErrors = relatedErrors
+    }
+
+    func matches(jobID: String?, filename: String?) -> Bool {
+        if let jobID, let recordedID = self.jobID { return jobID == recordedID }
+        return filename == self.filename || filename == nil || self.filename == nil
     }
 }
 

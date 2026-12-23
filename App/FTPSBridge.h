@@ -21,6 +21,16 @@ NS_ASSUME_NONNULL_BEGIN
               error:(NSError **)error
     NS_SWIFT_NAME(download(path:to:host:serial:code:ca:progress:));
 
++ (BOOL)listDirectory:(NSString *)path
+                   to:(NSURL *)file
+                 host:(NSString *)host
+               serial:(NSString *)serial
+                 code:(NSString *)code
+                   ca:(NSURL *)ca
+             progress:(NSProgress *)progress
+                error:(NSError **)error
+    NS_SWIFT_NAME(list(directory:to:host:serial:code:ca:progress:));
+
 + (BOOL)uploadFile:(NSURL *)file
               name:(NSString *)name
               host:(NSString *)host
