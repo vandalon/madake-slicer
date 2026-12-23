@@ -260,13 +260,18 @@ struct PrinterJob: Identifiable, Sendable {
         }
         self.platePath = plate.path
         self.checksum = hash.finalize().map { String(format: "%02x", $0) }.joined()
-        // Length retains small extrusions that round to zero grams.
-        let filamentCount = max(length.count, weight.count)
-        self.filamentCount = filamentCount
-        self.usedFilaments = (0..<filamentCount).filter { index in
+        // Studio packages can omit per-filament G-code totals. Their plate metadata
+        // still identifies each filament that the slice actually consumes.
+        let measuredCount = max(length.count, weight.count)
+        let measuredFilaments = (0..<measuredCount).filter { index in
             (length.indices.contains(index) && length[index] > 0) ||
                 (weight.indices.contains(index) && weight[index] > 0)
         }
+        let used = measuredFilaments.isEmpty ? plateMetadata.usedFilaments.sorted() : measuredFilaments
+        self.usedFilaments = used
+        self.filamentCount = measuredFilaments.isEmpty
+            ? max(measuredCount, min(64, profile.filament_type?.count ?? 0), (used.last ?? -1) + 1)
+            : measuredCount
         self.filamentTypes = profile.filament_type ?? []
         self.filamentColors = profile.filamentColors
     }
@@ -366,15 +371,22 @@ struct PrinterJob: Identifiable, Sendable {
         return ActivePlate(parts: parts, mask: mask, preview: preview)
     }
 
-    private static func sliceMetadata(archive: Archive, platePath: String) -> (parts: [Part], filamentMap: [Int]?) {
+    private struct SlicePlateMetadata {
+        var parts: [Part] = []
+        var filamentMap: [Int]?
+        var usedFilaments: Set<Int> = []
+    }
+
+    private static func sliceMetadata(archive: Archive, platePath: String) -> SlicePlateMetadata {
         guard let plate = Int(platePath.dropFirst("Metadata/plate_".count).dropLast(".gcode".count)),
-              let xml = readMetadata(archive, path: "Metadata/slice_info.config") else { return ([], nil) }
+              let xml = readMetadata(archive, path: "Metadata/slice_info.config") else { return .init() }
         let parser = XMLParser(data: xml)
         let reader = SlicePartReader()
         parser.shouldResolveExternalEntities = false
         parser.delegate = reader
-        guard parser.parse() else { return ([], nil) }
-        return (validated(reader.plates[plate] ?? []), reader.filamentMaps[plate])
+        guard parser.parse(), var metadata = reader.plates[plate] else { return .init() }
+        metadata.parts = validated(metadata.parts)
+        return metadata
     }
 
     private static func readPartBounds(archive: Archive, platePath: String) -> [Part] {
@@ -398,11 +410,9 @@ struct PrinterJob: Identifiable, Sendable {
     }
 
     private final class SlicePartReader: NSObject, XMLParserDelegate {
-        var plates: [Int: [Part]] = [:]
-        var filamentMaps: [Int: [Int]] = [:]
+        var plates: [Int: SlicePlateMetadata] = [:]
         private var plate: Int?
-        private var filamentMap: [Int]?
-        private var parts: [Part] = []
+        private var current = SlicePlateMetadata()
         private var inPlate = false
 
         func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
@@ -410,26 +420,30 @@ struct PrinterJob: Identifiable, Sendable {
             if name == "plate" {
                 inPlate = true
                 plate = nil
-                parts = []
-                filamentMap = nil
+                current = .init()
             } else if inPlate, name == "metadata", attributes["key"] == "index" {
                 plate = attributes["value"].flatMap(Int.init)
             } else if inPlate, name == "metadata", attributes["key"] == "filament_maps",
                       let value = attributes["value"] {
                 let fields = value.split(whereSeparator: { $0 == "," || $0.isWhitespace })
                 let map = fields.compactMap { Int($0) }
-                if !map.isEmpty && map.count == fields.count { filamentMap = map }
+                if !map.isEmpty && map.count == fields.count { current.filamentMap = map }
             } else if inPlate, name == "object", let id = attributes["identify_id"].flatMap(Int.init) {
-                parts.append(Part(id: id, name: attributes["name"]))
+                current.parts.append(Part(id: id, name: attributes["name"]))
+            } else if inPlate, name == "filament", let id = attributes["id"].flatMap(Int.init), (1...64).contains(id) {
+                let usedAmount = ["used_m", "used_g"].compactMap { attributes[$0].flatMap(Double.init) }
+                let markedUsed = ["used_for_object", "used_for_support", "directly_used"]
+                    .contains { attributes[$0] == "true" }
+                if usedAmount.contains(where: { $0.isFinite && $0 > 0 }) || markedUsed {
+                    current.usedFilaments.insert(id - 1)
+                }
             }
         }
 
-        func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
+        func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?,
+                    qualifiedName: String?) {
             if name == "plate" {
-                if let plate {
-                    plates[plate] = parts
-                    filamentMaps[plate] = filamentMap
-                }
+                if let plate { plates[plate] = current }
                 inPlate = false
             }
         }
