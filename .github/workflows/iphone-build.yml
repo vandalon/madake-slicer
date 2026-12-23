@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 180
     env:
       DEVELOPER_DIR: ${{ inputs.use_xcode_27 && '/Applications/Xcode_27.2.app/Contents/Developer' || '/Applications/Xcode_26.6.app/Contents/Developer' }}
+      CMAKE_RELEASE: '4.3.3'
       CCACHE_DISABLE: '1'
       ORCA_BUILD_JOBS: '3'
 
@@ -35,10 +36,10 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/madake-tools"
           cd "$RUNNER_TEMP/madake-tools"
-          cmake_release=https://github.com/Kitware/CMake/releases/download/v4.3.3
-          cmake_archive=cmake-4.3.3-macos-universal.tar.gz
+          cmake_release="https://github.com/Kitware/CMake/releases/download/v$CMAKE_RELEASE"
+          cmake_archive="cmake-$CMAKE_RELEASE-macos-universal.tar.gz"
           curl --fail --location --retry 4 --remote-name "$cmake_release/$cmake_archive"
-          curl --fail --location --retry 4 "$cmake_release/cmake-4.3.3-SHA-256.txt" \
+          curl --fail --location --retry 4 "$cmake_release/cmake-$CMAKE_RELEASE-SHA-256.txt" \
             | awk -v name="$cmake_archive" '$2 == name' | shasum -a 256 -c
           tar -xzf "$cmake_archive" --strip-components 1
           echo "$RUNNER_TEMP/madake-tools/CMake.app/Contents/bin" >> "$GITHUB_PATH"
@@ -56,6 +57,12 @@ jobs:
           xcode_build="$(printf '%s\n' "$xcode_version" | awk '/^Build version / { print $3 }')"
           [[ "$xcode_build" =~ ^[[:alnum:]]+$ ]]
           echo "xcode_build=$xcode_build" >> "$GITHUB_OUTPUT"
+          # Reuse the pre-migration cache only for its original native build inputs.
+          if [[ "$RUNNER_ARCH" == X64 && "$xcode_build" == 17F113 && "$CMAKE_RELEASE" == 4.3.3 ]] &&
+            git diff --quiet a74c133871598db301e4d1f312b27f060f200fe7 -- \
+              Scripts/orca-source.env Scripts/build-orca.sh Scripts/stage-orca.sh ':(glob)Scripts/orca-*.patch'; then
+            echo 'legacy_orca_key=orca-X64-xcode-17F113-4b89574a85e3d4cff0f8bd672a830cd3522e8bfecf581928171ec7d1f42eb34c' >> "$GITHUB_OUTPUT"
+          fi
           cmake --version
           ninja --version
           makeinfo --version
@@ -66,17 +73,22 @@ jobs:
 
       - name: Cache Orca and its source downloads
         id: orca-cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: |
             ${{ runner.temp }}/madake-orca/build/ios-xcframework/OrcaCore.xcframework
             ${{ runner.temp }}/madake-orca/deps/DL_CACHE
-          key: orca-${{ runner.arch }}-xcode-${{ steps.toolchain.outputs.xcode_build }}-${{ hashFiles('Scripts/orca-*.patch', 'Scripts/orca-source.env', 'Scripts/build-orca.sh', '.github/workflows/iphone-build.yml') }}
+          key: orca-v2-${{ runner.arch }}-xcode-${{ steps.toolchain.outputs.xcode_build }}-cmake-${{ env.CMAKE_RELEASE }}-${{ hashFiles('Scripts/orca-*.patch', 'Scripts/orca-source.env', 'Scripts/build-orca.sh', 'Scripts/stage-orca.sh') }}
+          restore-keys: ${{ steps.toolchain.outputs.legacy_orca_key }}
 
       - name: Seed the Orca source downloads
         if: steps.orca-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
+          if [[ -d "$RUNNER_TEMP/madake-orca/deps/DL_CACHE" &&
+            -f "$RUNNER_TEMP/madake-orca/build/ios-xcframework/OrcaCore.xcframework/ios-arm64/libOrcaCore.a" ]]; then
+            exit 0
+          fi
           bundle="$RUNNER_TEMP/madake-native-inputs.tar.gz"
           curl --fail --location --retry 4 --output "$bundle" \
             https://github.com/vandalon/madake-slicer/releases/download/v0.1.0-build.73/MadakeSlicer-0.1.0-build.73-source.tar.gz
@@ -85,20 +97,74 @@ jobs:
             MadakeSlicer-source/OrcaMobile/deps/DL_CACHE
           rm "$bundle"
 
-      - name: Prepare the native libraries
+      - name: Prepare Orca for Xcode
         shell: bash
-        env:
-          ORCA_CACHE_HIT: ${{ steps.orca-cache.outputs.cache-hit }}
         run: |
-          if [[ "$ORCA_CACHE_HIT" == true ]]; then
+          if [[ -f "$RUNNER_TEMP/madake-orca/build/ios-xcframework/OrcaCore.xcframework/ios-arm64/libOrcaCore.a" ]]; then
             Scripts/stage-orca.sh "$RUNNER_TEMP/madake-orca"
           else
             Scripts/build-orca.sh "$RUNNER_TEMP/madake-orca"
           fi
+
+      - name: Save Orca and its source downloads
+        if: steps.orca-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ runner.temp }}/madake-orca/build/ios-xcframework/OrcaCore.xcframework
+            ${{ runner.temp }}/madake-orca/deps/DL_CACHE
+          key: ${{ steps.orca-cache.outputs.cache-primary-key }}
+
+      - name: Cache transfer libraries and source archives
+        id: transfer-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            TransferBuild
+            ${{ runner.temp }}/madake-transfer/*.tar.*
+          key: transfer-${{ runner.arch }}-xcode-${{ steps.toolchain.outputs.xcode_build }}-cmake-${{ env.CMAKE_RELEASE }}-${{ hashFiles('Scripts/build-transfer.sh') }}
+
+      - name: Build transfer libraries
+        if: steps.transfer-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
           mkdir -p "$RUNNER_TEMP/madake-transfer"
           Scripts/build-transfer.sh "$RUNNER_TEMP/madake-transfer"
 
+      - name: Save transfer libraries and source archives
+        if: steps.transfer-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            TransferBuild
+            ${{ runner.temp }}/madake-transfer/*.tar.*
+          key: ${{ steps.transfer-cache.outputs.cache-primary-key }}
+
+      - name: Cache SwiftPM packages
+        id: swiftpm-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/madake-packages
+          key: swiftpm-${{ runner.arch }}-xcode-${{ steps.toolchain.outputs.xcode_build }}-${{ hashFiles('PrintLAN.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+
+      - name: Resolve SwiftPM packages
+        if: steps.swiftpm-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 12
+        shell: bash
+        run: |
+          xcodebuild -resolvePackageDependencies -project PrintLAN.xcodeproj -scheme PrintLAN \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/madake-packages" \
+            -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates
+
+      - name: Save SwiftPM packages
+        if: steps.swiftpm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/madake-packages
+          key: ${{ steps.swiftpm-cache.outputs.cache-primary-key }}
+
       - name: Build the unsigned iPhone app
+        timeout-minutes: 25
         shell: bash
         run: |
           latest_release="$(git tag --list 'v*-build.*' | awk -F '-build[.]' -v latest=88 '$NF ~ /^[0-9]+$/ && $NF + 0 > latest { latest = $NF + 0 } END { print latest }')"
