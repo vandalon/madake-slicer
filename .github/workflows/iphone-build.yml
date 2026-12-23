@@ -2,6 +2,11 @@ name: Build Madake for iPhone
 
 on:
   workflow_dispatch:
+    inputs:
+      use_xcode_27:
+        description: Use the Xcode 27 runner
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -12,10 +17,10 @@ permissions:
 
 jobs:
   iphone:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.use_xcode_27 && 'xcode-27' || 'macos-26' }}
     timeout-minutes: 180
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      DEVELOPER_DIR: ${{ inputs.use_xcode_27 && '/Applications/Xcode_27.2.app/Contents/Developer' || '/Applications/Xcode_26.6.app/Contents/Developer' }}
       CCACHE_DISABLE: '1'
       ORCA_BUILD_JOBS: '3'
 
@@ -42,9 +47,14 @@ jobs:
           fi
 
       - name: Check the toolchain and fetch Orca Mobile
+        id: toolchain
         shell: bash
         run: |
-          xcodebuild -version
+          xcode_version="$(xcodebuild -version)"
+          printf '%s\n' "$xcode_version"
+          xcode_build="$(printf '%s\n' "$xcode_version" | awk '/^Build version / { print $3 }')"
+          [[ "$xcode_build" =~ ^[[:alnum:]]+$ ]]
+          echo "xcode_build=$xcode_build" >> "$GITHUB_OUTPUT"
           cmake --version
           ninja --version
           makeinfo --version
@@ -60,7 +70,7 @@ jobs:
           path: |
             ${{ runner.temp }}/madake-orca/build/ios-xcframework/OrcaCore.xcframework
             ${{ runner.temp }}/madake-orca/deps/DL_CACHE
-          key: orca-${{ runner.arch }}-xcode-27B52-${{ hashFiles('Scripts/orca-*.patch', 'Scripts/orca-source.env', 'Scripts/build-orca.sh', '.github/workflows/iphone-build.yml') }}
+          key: orca-${{ runner.arch }}-xcode-${{ steps.toolchain.outputs.xcode_build }}-${{ hashFiles('Scripts/orca-*.patch', 'Scripts/orca-source.env', 'Scripts/build-orca.sh', '.github/workflows/iphone-build.yml') }}
 
       - name: Seed the Orca source downloads
         if: steps.orca-cache.outputs.cache-hit != 'true'
