@@ -224,17 +224,23 @@ enum PrinterHeater: Hashable {
         }
     }
 
-    func maximum(for model: String) -> Int {
-        // Published limits for the H2D and A1 mini. Other models use the existing limits.
+    func maximum(for model: String, highVoltage: Bool? = nil) -> Int? {
+        // Bambu specifications and the pinned Orca DeviceManager printer profiles.
+        let limits: (nozzle: Int, bed: Int, chamber: Int?)
+        switch model {
+        case "Bambu Lab A1", "Bambu Lab P1P", "Bambu Lab P1S": limits = (300, 100, nil)
+        case "Bambu Lab A1 mini", "Bambu Lab A2L": limits = (300, 80, nil)
+        case "Bambu Lab P2S": limits = (300, 110, nil)
+        case "Bambu Lab X1", "Bambu Lab X1 Carbon": limits = (300, highVoltage == false ? 120 : 110, nil)
+        case "Bambu Lab X1E": limits = (320, 110, 60)
+        case "Bambu Lab X2D": limits = (300, 120, 65)
+        case "Bambu Lab H2C", "Bambu Lab H2D", "Bambu Lab H2D Pro", "Bambu Lab H2S": limits = (350, 120, 65)
+        default: return nil
+        }
         switch self {
-        case .nozzle: return model == "Bambu Lab H2D" ? 350 : 300
-        case .bed:
-            switch model {
-            case "Bambu Lab H2D": return 120
-            case "Bambu Lab A1 mini": return 80
-            default: return 100
-            }
-        case .chamber: return model == "Bambu Lab H2D" ? 65 : 60
+        case .nozzle: return limits.nozzle
+        case .bed: return limits.bed
+        case .chamber: return limits.chamber
         }
     }
 
@@ -307,9 +313,9 @@ struct PrinterAMSSlot: Identifiable {
         L(id == mainExternalID(for: model) ? "Externe hoofdspoel" : "Externe hulpspoel")
     }
 
-    var filamentChangeTemperature: Int {
-        guard let low, let high, (130...350).contains(low), (low...350).contains(high) else { return -1 }
-        return (low + high) / 2
+    func filamentChangeTemperature(maximum: Int?) -> Int {
+        guard let maximum, let low, let high, low >= 130, low <= high, low <= maximum else { return -1 }
+        return (low + min(high, maximum)) / 2
     }
 
     func shortLocation(for model: String) -> String {
@@ -503,12 +509,15 @@ struct PrinterStatus {
     var file: String?
     var progress: Int?
     var minutesRemaining: Int?
-    var remainingReportedAt = Date()
+    private var finishEstimate: Date?
     var gcodeFile: String?
     var reportedFile: String?
     var subtaskID: String?
     var skippedIDs: Set<Int> = []
     var currentLayer: Int?
+    private(set) var totalLayers: Int?
+    private var alertsBeforePause: [PrinterDiagnostic] = []
+    private var observedPauseTransition = false
     private(set) var printStage: Int?
     private(set) var controlJobID: UUID?
     private var nextJob: ActivePartJob?
@@ -609,6 +618,38 @@ struct PrinterStatus {
     private var legacyFlags: UInt64?
     private var cameraConfiguration: UInt64?
     private var additionalCapabilities: UInt64?
+    private var reportedBedLimit: Int?
+
+    func temperatureLimit(_ heater: PrinterHeater, model: String) -> Int? {
+        let packedVoltage = configuration == nil ? nil : capabilities.map { $0 & (1 << 2) != 0 }
+        let highVoltage = packedVoltage ?? legacyFlags.map { $0 & (1 << 3) != 0 }
+        guard let maximum = heater.maximum(for: model, highVoltage: highVoltage) else { return nil }
+        if heater == .bed, let reportedBedLimit { return min(maximum, reportedBedLimit) }
+        return maximum
+    }
+
+    func settingValue(_ setting: PrinterSetting, model: String) -> Bool? {
+        if setting == .tangleDetection { return filamentTangleProtection }
+        if let explicit = options[setting] { return explicit }
+        switch setting {
+        case .sound:
+            if let capabilities, let configuration {
+                return capabilities & (1 << 8) != 0 ? configuration & (1 << 22) != 0 : nil
+            }
+            guard let legacyFlags, legacyFlags & (1 << 18) != 0 else { return nil }
+            return legacyFlags & (1 << 17) != 0
+        case .filamentBackup:
+            guard !amsUnits.isEmpty else { return nil }
+            if let configuration { return configuration & (1 << 18) != 0 }
+            return legacyFlags.map { $0 & (1 << 10) != 0 }
+        case .recovery:
+            guard PrinterHeater.bed.maximum(for: model) != nil else { return nil }
+            if let configuration { return configuration & (1 << 16) != 0 }
+            guard model != "Bambu Lab X1", model != "Bambu Lab X1 Carbon" else { return nil }
+            return legacyFlags.map { $0 & (1 << 4) != 0 }
+        case .tangleDetection: return nil
+        }
+    }
 
     func detection(_ feature: PrinterDetection) -> PrinterDetection.Reading? {
         let support = feature.usesAdditionalCapabilities ? additionalCapabilities : capabilities
@@ -737,6 +778,33 @@ struct PrinterStatus {
         return Self.activity(forStage: printStage) ?? stateLabel
     }
 
+    var layerLabel: String? {
+        guard isPrinting || isPaused, let layer = currentLayer, layer > 0 else { return nil }
+        if let totalLayers, totalLayers >= layer {
+            return String(format: L("Laag %@ / %@"), String(layer), String(totalLayers))
+        }
+        return String(format: L("Laag %@"), String(layer))
+    }
+
+    var estimatedFinish: Date? {
+        isPrinting ? finishEstimate : nil
+    }
+
+    var estimatedFinishLabel: String? {
+        guard let estimatedFinish else { return nil }
+        let day: Date.FormatStyle.DateStyle = Calendar.current.isDateInToday(estimatedFinish) ? .omitted : .abbreviated
+        return String(format: L("Verwacht klaar %@"), estimatedFinish.formatted(date: day, time: .shortened))
+    }
+
+    func pauseReason(deviceType: String) -> String? {
+        guard isPaused else { return nil }
+        let eligible = diagnostics.filter { issue in
+            !issue.isCommandVerificationFailure && (!issue.isHMS ||
+                (observedPauseTransition && issue.severity != .information && !alertsBeforePause.contains(issue)))
+        }
+        return filamentPrompt?.message ?? eligible.lazy.compactMap { $0.message(deviceType: deviceType) }.first
+    }
+
     static func activity(forStage stage: Int?) -> String? {
         switch stage {
         case 1, 40, 47, 48: return L("Bouwplaat nivelleren")
@@ -778,6 +846,8 @@ struct PrinterStatus {
             return normalized.isEmpty ? nil : normalized
         }
         let previousState = state?.uppercased()
+        let beginPause = nextState == "PAUSE" && previousState != "PAUSE"
+        let previouslyReported = beginPause ? reportedDiagnostics : []
         let wasInProgress = isPrintInProgress
         let currentID = subtaskID.flatMap { $0 == "0" || $0.isEmpty ? nil : $0 }
         let reportedID = report.subtaskID.flatMap { $0 == "0" || $0.isEmpty ? nil : $0 }
@@ -820,8 +890,10 @@ struct PrinterStatus {
             nextJob = nil
             skippedIDs = []
             currentLayer = nil
+            totalLayers = nil
             progress = nil
             minutesRemaining = nil
+            finishEstimate = nil
             printError = nil
             motionError = nil
             resumedErrorIDs.removeAll()
@@ -830,6 +902,13 @@ struct PrinterStatus {
             if let nextState, wasInProgress || nextState != previousState || replacedJob {
                 nextJob = nil
             }
+        }
+        if beginPause || (changedJob && isPaused) {
+            alertsBeforePause = previouslyReported.filter(\.isHMS)
+            observedPauseTransition = previousState != nil
+        } else if !isPaused {
+            alertsBeforePause = []
+            observedPauseTransition = false
         }
         let updatesDiagnostics = report.isFullStatus || report.printError?.value != nil ||
             report.motionError?.value != nil || report.hms?.diagnostics != nil
@@ -898,10 +977,27 @@ struct PrinterStatus {
         }
         if let skippedIDs = report.skippedIDs { self.skippedIDs = Set(skippedIDs) }
         if let layer = report.currentLayer { self.currentLayer = layer }
+        if let count = report.totalLayerCount?.value.flatMap(Int.init(exactly:)) {
+            totalLayers = count > 0 ? count : nil
+        }
         if let progress = report.progress { self.progress = min(100, max(0, progress)) }
-        if let minutesRemaining = report.minutesRemaining {
-            self.minutesRemaining = max(0, min(minutesRemaining, 525_600))
-            remainingReportedAt = Date()
+        if let minutes = report.minutesRemaining {
+            let remaining = max(0, min(minutes, 525_600))
+            let changed = remaining != minutesRemaining
+            minutesRemaining = remaining
+            if remaining == 0 {
+                finishEstimate = nil
+            } else {
+                let now = Date()
+                let candidate = now.addingTimeInterval(Double(remaining) * 60)
+                // The printer rounds to minutes. Keep the deadline stable between reports.
+                let drift = finishEstimate.map { abs(candidate.timeIntervalSince($0)) } ?? .infinity
+                if changedJob || previousState != state || drift >= (changed ? 60 : 120) {
+                    finishEstimate = candidate
+                }
+            }
+        } else if isPrinting, previousState != "RUNNING", let remaining = minutesRemaining, remaining > 0 {
+            finishEstimate = Date().addingTimeInterval(Double(remaining) * 60)
         }
         if let nozzle = report.nozzle { self.nozzle = nozzle }
         if let bed = report.bed { self.bed = bed }
@@ -1002,6 +1098,9 @@ struct PrinterStatus {
         if let brtc = report.ipcam?.brtc_service { brtcEnabled = brtc == "enable" }
         if let bits = report.capabilities?.value { capabilities = bits }
         if let bits = report.configuration?.value { configuration = bits }
+        if let limit = report.bedTemperatureLimit?.value.flatMap(Int.init(exactly:)), (1...150).contains(limit) {
+            reportedBedLimit = limit
+        }
         if let bits = report.legacyFlags?.value { legacyFlags = bits }
         if let bits = report.cameraSettings?.cfg?.value { cameraConfiguration = bits }
         if let bits = report.additionalCapabilities?.value { additionalCapabilities = bits }
@@ -1137,6 +1236,7 @@ struct PrinterReport: Decodable {
     let cameraSettings: CameraSettings?
     let capabilities: PrinterConfigBits?
     let configuration: PrinterConfigBits?
+    let bedTemperatureLimit: PrinterReading?
     let legacyFlags: PrinterConfigBits?
     let additionalCapabilities: PrinterConfigBits?
     let command: String?
@@ -1162,6 +1262,7 @@ struct PrinterReport: Decodable {
     var subtaskID: String? { reportedSubtask?.text }
     let skippedIDs: [Int]?
     let currentLayer: Int?
+    let totalLayerCount: PrinterReading?
     let printStage: PrinterReading?
     let progress: Int?
     let minutesRemaining: Int?
@@ -1247,6 +1348,7 @@ struct PrinterReport: Decodable {
         case file = "subtask_name"
         case gcodeFile = "gcode_file", reportedFile = "file", reportedSubtask = "subtask_id"
         case skippedIDs = "s_objs", currentLayer = "layer_num"
+        case totalLayerCount = "total_layer_num"
         case printStage = "stg_cur"
         case progress = "mc_percent"
         case minutesRemaining = "mc_remaining_time"
@@ -1263,6 +1365,7 @@ struct PrinterReport: Decodable {
         case refill = "auto_switch_filament", recovery = "auto_recovery"
         case sound = "sound_enable", tangle = "filament_tangle_detect"
         case cameraSettings = "xcam", capabilities = "fun", configuration = "cfg"
+        case bedTemperatureLimit = "bed_temperature_limit"
         case externalTray = "vt_tray", virtualTrays = "vir_slot"
         case legacyFlags = "home_flag", additionalCapabilities = "fun2"
     }
@@ -1273,9 +1376,9 @@ struct PrinterReport: Decodable {
     }
 
     var hasTelemetry: Bool {
-        isFullStatus || state != nil || printStage?.value != nil || file != nil || gcodeFile != nil || reportedFile != nil || skippedIDs != nil || currentLayer != nil || progress != nil || minutesRemaining != nil ||
+        isFullStatus || state != nil || printStage?.value != nil || file != nil || gcodeFile != nil || reportedFile != nil || skippedIDs != nil || currentLayer != nil || totalLayerCount?.value != nil || progress != nil || minutesRemaining != nil ||
             printError?.value != nil || motionError?.value != nil || hms?.diagnostics != nil ||
-            capabilities?.value != nil || configuration?.value != nil || cameraSettings?.cfg?.value != nil ||
+            capabilities?.value != nil || configuration?.value != nil || bedTemperatureLimit?.value != nil || cameraSettings?.cfg?.value != nil ||
             legacyFlags?.value != nil || additionalCapabilities?.value != nil ||
             externalTray != nil || virtualTrays != nil || amsStatus?.value != nil ||
             filamentSensor?.value != nil || amsProtocolFlags?.value != nil || accessories?.value != nil ||
@@ -1315,8 +1418,8 @@ enum PrinterSetting: String, CaseIterable {
 
     var title: String {
         switch self {
-        case .recovery: L("Hervatten na stroomuitval")
-        case .sound: L("Meldingsgeluiden")
+        case .recovery: L("Automatisch herstellen bij stapverlies")
+        case .sound: L("Printergeluiden")
         case .filamentBackup: L("Automatisch van spoel wisselen")
         case .tangleDetection: L("Filamentknoop detecteren")
         }
@@ -1419,6 +1522,26 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
     @Published private var failureLogs: [String: [PrinterFailureLogEntry]] = {
         guard let data = UserDefaults.standard.data(forKey: failureLogKey) else { return [:] }
         return (try? JSONDecoder().decode([String: [PrinterFailureLogEntry]].self, from: data)) ?? [:]
+    }()
+    private struct ClearedLog: Codable, Equatable {
+        struct Failure: Codable, Equatable {
+            let jobID: String?
+            let filename: String?
+
+            func matches(jobID: String?, filename: String?) -> Bool {
+                if let jobID, let recordedID = self.jobID { return jobID == recordedID }
+                return filename == self.filename || filename == nil || self.filename == nil
+            }
+        }
+
+        var reported: [PrinterDiagnostic]
+        var failure: Failure?
+    }
+
+    private static let clearedLogKey = "printLANClearedDiagnosticLog"
+    private var clearedLogs: [String: ClearedLog] = {
+        guard let data = UserDefaults.standard.data(forKey: clearedLogKey) else { return [:] }
+        return (try? JSONDecoder().decode([String: ClearedLog].self, from: data)) ?? [:]
     }()
     private static let diagnosticDismissalKey = "printLANDiagnosticDismissals"
     private lazy var savedDiagnosticDismissals: [String: [String: PrinterDiagnostic]] = {
@@ -1564,13 +1687,52 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         saveFailures(entries, for: printer)
     }
 
+    func clearDiagnosticLog(for serial: String) {
+        let printer = serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !isDemo, !printer.isEmpty else { return }
+        let snapshot = printer == deviceSerial ? status : nil
+        let reported = snapshot?.reportedDiagnostics ?? diagnosticLog(for: printer).map(\.diagnostic)
+        let failure: ClearedLog.Failure?
+        if let snapshot, snapshot.state == "FAILED" {
+            let identity = failureIdentity(snapshot)
+            failure = .init(jobID: identity.jobID, filename: identity.filename)
+        } else if snapshot == nil, let latest = failureLog(for: printer).first {
+            failure = .init(jobID: latest.jobID, filename: latest.filename)
+        } else {
+            failure = nil
+        }
+        saveClearedLog(.init(reported: reported, failure: failure), for: printer)
+        diagnosticLogs.removeValue(forKey: printer)
+        persistDiagnosticLogs()
+        saveFailures([], for: printer)
+    }
+
+    private func failureIdentity(_ snapshot: PrinterStatus) -> (jobID: String?, filename: String?) {
+        let jobID = snapshot.subtaskID.flatMap { $0.isEmpty || $0 == "0" ? nil : $0 }
+        let filename = [snapshot.file, snapshot.gcodeFile, snapshot.reportedFile]
+            .compactMap { $0 }.first { !$0.isEmpty }
+        return (jobID, filename)
+    }
+
+    private func saveClearedLog(_ reset: ClearedLog, for printer: String) {
+        let value = reset.reported.isEmpty && reset.failure == nil ? nil : reset
+        guard clearedLogs[printer] != value else { return }
+        clearedLogs[printer] = value
+        if let data = try? JSONEncoder().encode(clearedLogs) {
+            UserDefaults.standard.set(data, forKey: Self.clearedLogKey)
+        }
+    }
+
     private func recordFailedPrint(_ snapshot: PrinterStatus, previous: PrinterStatus?, isFullStatus: Bool) {
         let printer = deviceSerial.uppercased()
         guard !isDemo, !printer.isEmpty, snapshot.state == "FAILED", !snapshot.printWasCanceled,
               stopFeedback != .ended || snapshot.printFault != nil else { return }
-        let jobID = snapshot.subtaskID.flatMap { $0.isEmpty || $0 == "0" ? nil : $0 }
-        let filename = [snapshot.file, snapshot.gcodeFile, snapshot.reportedFile]
-            .compactMap { $0 }.first { !$0.isEmpty }
+        let (jobID, filename) = failureIdentity(snapshot)
+        if var reset = clearedLogs[printer], let failure = reset.failure {
+            if failure.matches(jobID: jobID, filename: filename) { return }
+            reset.failure = nil
+            saveClearedLog(reset, for: printer)
+        }
         let wasActive = previous.map {
             $0.isPrinting || $0.isPaused || $0.state == "PREPARE" || $0.state == "SLICING"
         } == true
@@ -1610,18 +1772,32 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
     }
 
     private func saveFailures(_ entries: [PrinterFailureLogEntry], for printer: String) {
-        failureLogs[printer] = entries
+        failureLogs[printer] = entries.isEmpty ? nil : entries
         if let data = try? JSONEncoder().encode(failureLogs) {
             UserDefaults.standard.set(data, forKey: Self.failureLogKey)
         }
     }
 
-    private func recordDiagnostics(from snapshot: PrinterStatus) {
+    private func recordDiagnostics(from snapshot: PrinterStatus, report: PrinterReport) {
         let printer = deviceSerial.uppercased()
         guard !isDemo, !printer.isEmpty else { return }
+        let reported = snapshot.reportedDiagnostics
+        if var reset = clearedLogs[printer] {
+            let hasHMS = report.hms?.diagnostics != nil
+            let hasPrintError = report.printError?.value != nil || report.motionError?.value != nil
+            if report.isFullStatus || hasHMS || hasPrintError {
+                reset.reported = reset.reported.filter { issue in
+                    let updated = report.isFullStatus || (issue.isHMS ? hasHMS : hasPrintError)
+                    return !updated || reported.contains(issue)
+                }
+            }
+            if let state = snapshot.state, state != "FAILED" { reset.failure = nil }
+            saveClearedLog(reset, for: printer)
+        }
+        let suppressed = clearedLogs[printer]?.reported ?? []
         let existing = diagnosticLogs[printer] ?? []
-        let unseen = snapshot.reportedDiagnostics.filter { issue in
-            !existing.contains { entry in
+        let unseen = reported.filter { issue in
+            !suppressed.contains(issue) && !existing.contains { entry in
                 entry.diagnostic.id == issue.id && entry.diagnostic.eventTimestamp == issue.eventTimestamp
             }
         }
@@ -1629,6 +1805,10 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         let receivedAt = Date()
         let additions = unseen.map { PrinterDiagnosticLogEntry(diagnostic: $0, firstSeen: receivedAt) }
         diagnosticLogs[printer] = Array((additions + existing).prefix(50))
+        persistDiagnosticLogs()
+    }
+
+    private func persistDiagnosticLogs() {
         if let data = try? JSONEncoder().encode(diagnosticLogs) {
             UserDefaults.standard.set(data, forKey: Self.diagnosticLogKey)
         }
@@ -1831,26 +2011,36 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
             return
         }
         guard let status = recentStatus(), status.isReadyForNewJob || status.isPrinting || status.isPaused,
-              (0...heater.maximum(for: model)).contains(degrees) else { return }
+              let maximum = status.temperatureLimit(heater, model: model), (0...maximum).contains(degrees) else { return }
+        let commandHeater: PrinterHeater
         switch heater {
         case .nozzle(let tool):
             if let tool {
-                guard Self.supportsTwoTools(model), status.toolTemperatures[tool] != nil else { return }
+                guard status.toolTemperatures[tool] != nil else { return }
+                if Self.supportsTwoTools(model) {
+                    commandHeater = heater
+                } else {
+                    guard status.toolTemperatures.count == 1 else { return }
+                    commandHeater = .nozzle(nil)
+                }
             } else {
                 guard status.nozzle != nil else { return }
+                commandHeater = heater
             }
         case .bed: return
         case .chamber:
-            guard status.chamber != nil, model == "Bambu Lab X2D" || model.hasPrefix("Bambu Lab H2") else { return }
+            guard status.chamber != nil else { return }
+            commandHeater = heater
         }
-        publish(section: "print", command: "gcode_line", param: heater.command(for: degrees) + "\n")
+        publish(section: "print", command: "gcode_line", param: commandHeater.command(for: degrees) + "\n")
     }
 
     private func setBedTemperature(_ degrees: Int, model: String) {
         bedTemperatureRejection = nil
         guard let status = recentStatus(),
               status.isReadyForNewJob || status.isPrinting || status.isPaused,
-              status.bed != nil, (0...PrinterHeater.bed.maximum(for: model)).contains(degrees) else {
+              status.bed != nil, let maximum = status.temperatureLimit(.bed, model: model),
+              (0...maximum).contains(degrees) else {
             finishBedTemperature(L("De bedtemperatuur kan nu niet worden aangepast. Vernieuw de printerstatus."))
             return
         }
@@ -1899,10 +2089,10 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         publish(section: "print", command: "gcode_line", param: "M106 P\(fan.rawValue) S\(pwm)\n")
     }
 
-    func setPrinterSetting(_ setting: PrinterSetting, enabled: Bool) {
+    func setPrinterSetting(_ setting: PrinterSetting, enabled: Bool, model: String) {
         guard let status = recentStatus(), status.isReadyForNewJob,
               !setting.needsAMS || !status.amsUnits.isEmpty,
-              (setting == .tangleDetection ? status.filamentTangleProtection : status.options[setting]) != nil else { return }
+              status.settingValue(setting, model: model) != nil else { return }
         var fields: [String: Any] = [setting.rawValue: enabled]
         if setting == .recovery { fields["option"] = enabled ? 1 : 0 }
         sendSetting("print_option", fields)
@@ -1988,7 +2178,7 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         return [.load(tool: nil)]
     }
 
-    func changeFilament(_ slot: PrinterAMSSlot, action: PrinterFilamentAction) {
+    func changeFilament(_ slot: PrinterAMSSlot, action: PrinterFilamentAction, model: String) {
         filamentMessageSlot = slot.id
         filamentRejection = nil
         guard let status = recentStatus() else {
@@ -2009,6 +2199,7 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         let sourceTemperature: Int
         let targetTemperature: Int
         let tool: Int?
+        let maximum = status.temperatureLimit(.nozzle(nil), model: model)
         switch action {
         case .load(let destination):
             tool = destination
@@ -2019,14 +2210,14 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
             let previous = destination.flatMap { status.filamentInTool($0) } ??
                 (status.loadedSpoolIDs.count == 1 ? status.loadedSpoolIDs.first : nil)
             let previousSlot = (status.amsSlots + status.externalSpools).first { $0.id == previous }
-            sourceTemperature = previousSlot?.filamentChangeTemperature ?? (current.isExternal ? current.filamentChangeTemperature : -1)
-            targetTemperature = current.filamentChangeTemperature
+            targetTemperature = current.filamentChangeTemperature(maximum: maximum)
+            sourceTemperature = previousSlot?.filamentChangeTemperature(maximum: maximum) ?? (current.isExternal ? targetTemperature : -1)
         case .unload:
             tool = nil
             unit = current.unit
             target = 255
             position = 255
-            sourceTemperature = current.filamentChangeTemperature
+            sourceTemperature = current.filamentChangeTemperature(maximum: maximum)
             targetTemperature = sourceTemperature
         }
 
@@ -2079,9 +2270,11 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         let extruder_id: Int?
     }
 
-    func setFilament(_ slot: PrinterAMSSlot, profile: AMSFilamentProfile, color: String) -> String? {
+    func setFilament(_ slot: PrinterAMSSlot, profile: AMSFilamentProfile, color: String, model: String) -> String? {
         let hex = color.trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "#")))
         guard spoolSaveSequence == nil, spoolSettingsRestriction(for: slot) == nil,
+              let maximum = status?.temperatureLimit(.nozzle(nil), model: model),
+              profile.low >= 130, profile.high >= profile.low, profile.high <= maximum,
               hex.range(of: "^[0-9A-Fa-f]{6}$", options: .regularExpression) != nil else { return nil }
         var fields: [String: Any] = [
             "ams_id": slot.unit, "slot_id": slot.slot, "tray_id": slot.isExternal ? PrinterAMSSlot.legacyExternalTray : slot.slot,
@@ -2987,7 +3180,7 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
             finishStart()
         }
         saveDiagnosticDismissals(from: snapshot)
-        recordDiagnostics(from: snapshot)
+        recordDiagnostics(from: snapshot, report: report)
         capturePrinterNotices(snapshot, previous: status)
         recordFailedPrint(snapshot, previous: status, isFullStatus: report.isFullStatus)
         status = snapshot

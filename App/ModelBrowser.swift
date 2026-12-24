@@ -7,16 +7,6 @@ struct ModelSite: Codable, Hashable, Identifiable {
     let name: String
     let url: URL
 
-    static let builtIn: [Self] = [
-        ("MakerWorld", "https://makerworld.com/"),
-        ("Printables", "https://www.printables.com/model"),
-        ("Thingiverse", "https://www.thingiverse.com/search"),
-        ("Thangs", "https://thangs.com/explore"),
-        ("Cults3D", "https://cults3d.com/en/creations/trending?only_free=true")
-    ].compactMap { name, address in
-        webURL(address).map { Self(name: name, url: $0) }
-    }
-
     static func webURL(_ address: String) -> URL? {
         let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !address.isEmpty, address.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }

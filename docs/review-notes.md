@@ -1,6 +1,6 @@
 # App Review notes draft
 
-Madake Slicer prepares and slices 3D models on the iPhone. With compatible Bambu Lab hardware, it can read printer status and send the user's print files and commands over the local network. Madake has no app account. The model sites in Projects are optional. **Projects → Add website** saves a local shortcut that opens in the built-in WebKit browser.
+Madake Slicer prepares and slices 3D models on the iPhone. With compatible Bambu Lab hardware, it can read printer status and send the user's print files and commands over the local network. Madake has no app account. **Projects → Add website** saves a shortcut to a website the user enters and opens it in the built-in WebKit browser.
 
 ## Review without a printer
 

@@ -2,11 +2,13 @@
 
 Madake Slicer runs on iPhone and iPad with iOS 17 or iPadOS 17 or later. Open `PrintLAN.xcodeproj` in Xcode and select a device and your development team to build and sign the app. In wider windows, the Printer tab shows the camera and controls side by side, and the 3D build-plate preview can grow taller.
 
-The **Projects** tab links to MakerWorld, Printables, Thingiverse, Thangs, and Cults3D below the import button. The sites open in Madake's browser. Supported downloads can open directly in Madake. Tap the Safari icon to open the current page in your default browser.
+Use **Projects → Add website** to save your own model-site shortcuts. The sites open in Madake's browser. Supported downloads can open directly in Madake. Tap the Safari icon to open the current page in your default browser.
 
 Madake opens 3MF, STL, OBJ, STEP, AMF, and PLY files. For a standalone model, choose a printer, nozzle, and filament profile. Madake reads the embedded settings from Bambu 3MF projects. You can preview and arrange parts on a build plate, then slice it with Orca to create a print package. The **Printer** tab shows status and controls the printer over the local network.
 
 ## LAN setup
+
+On the printer, turn on **LAN Only** and enable **Developer Mode** in the same menu if the model offers it. On the X2D, both are under **Settings → LAN Only**. Developer Mode lets Madake send LAN commands.
 
 Tap the printer name at the top of the **Printer** tab to switch printers or add one. Madake controls one printer at a time and stores each LAN access code in the iOS Keychain under the printer's serial number.
 

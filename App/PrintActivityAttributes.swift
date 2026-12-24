@@ -7,6 +7,9 @@ struct PrintActivityAttributes: ActivityAttributes {
         let progress: Int?
         let finishAt: Date?
         let staleLabel: String
+        let layerLabel: String?
+        let finishLabel: String?
+        let pauseReason: String?
     }
 
     let printer: String

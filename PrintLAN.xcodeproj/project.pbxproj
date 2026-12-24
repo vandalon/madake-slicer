@@ -76,7 +76,7 @@
   A00000000000000000000049 = {isa = PBXBuildFile; fileRef = A00000000000000000000048; };
   A0000000000000000000004A = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrintUpdates.swift; sourceTree = "<group>"; };
   A0000000000000000000004B = {isa = PBXBuildFile; fileRef = A0000000000000000000004A; };
-  A00000000000000000000050 = {isa = PBXNativeTarget; buildConfigurationList = A00000000000000000000058; buildPhases = (A00000000000000000000056, A00000000000000000000057); name = PrintLiveWidget; productName = PrintLiveWidget; productReference = A00000000000000000000051; productType = "com.apple.product-type.app-extension"; };
+  A00000000000000000000050 = {isa = PBXNativeTarget; buildConfigurationList = A00000000000000000000058; buildPhases = (A00000000000000000000056, A00000000000000000000057, A0000000000000000000005F); name = PrintLiveWidget; productName = PrintLiveWidget; productReference = A00000000000000000000051; productType = "com.apple.product-type.app-extension"; };
   A00000000000000000000051 = {isa = PBXFileReference; explicitFileType = wrapper.app-extension; path = PrintLiveWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
   A00000000000000000000052 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrintLiveWidget.swift; sourceTree = "<group>"; };
   A00000000000000000000053 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "PrintLiveWidget-Info.plist"; sourceTree = "<group>"; };
@@ -91,6 +91,8 @@
   A0000000000000000000005C = {isa = PBXTargetDependency; target = A00000000000000000000050; targetProxy = A0000000000000000000005D; };
   A0000000000000000000005D = {isa = PBXContainerItemProxy; containerPortal = A00000000000000000000001; proxyType = 1; remoteGlobalIDString = A00000000000000000000050; remoteInfo = PrintLiveWidget; };
   A0000000000000000000005E = {isa = PBXBuildFile; fileRef = A00000000000000000000051; settings = {ATTRIBUTES = (RemoveHeadersOnCopy); }; };
+  A0000000000000000000005F = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000060); runOnlyForDeploymentPostprocessing = 0; };
+  A00000000000000000000060 = {isa = PBXBuildFile; fileRef = A0000000000000000000003D; };
  };
  rootObject = A00000000000000000000001;
 }

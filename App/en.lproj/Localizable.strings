@@ -73,7 +73,8 @@
 "Gereed" = "Ready";
 "Geselecteerde onderdelen overslaan?" = "Skip the selected parts?";
 "Hervat print" = "Resume print";
-"Hervatten na stroomuitval" = "Resume after power loss";
+"Automatisch herstellen bij stapverlies" = "Auto-recover from step loss";
+"Maximum: %@ %@" = "Maximum: %@ %@";
 "Het certificaat van de printer kon niet worden gecontroleerd. Controleer het serienummer en de datum op je iPhone." = "Could not verify the printer certificate. Check the serial number and the date on your iPhone.";
 "Het filamentverbruik van dit pakket kon niet worden vastgesteld." = "Could not determine the filament usage for this package.";
 "Het lokale printbestand kon niet worden geopend voor upload." = "Could not open the local print file for upload.";
@@ -106,7 +107,7 @@
 "Livebeeld van de printer" = "Live printer video";
 "Lopende print stoppen?" = "Stop the current print?";
 "Maximaal" = "Maximum";
-"Meldingsgeluiden" = "Notification sounds";
+"Printergeluiden" = "Printer sounds";
 "Merk en materiaal" = "Brand and material";
 "Mislukt" = "Failed";
 "Naar printer" = "Send to printer";
@@ -180,6 +181,8 @@
 "Vernieuw snapshot" = "Refresh snapshot";
 "Vernieuw status" = "Refresh status";
 "Verwacht klaar %@" = "Estimated finish %@";
+"Laag %@" = "Layer %@";
+"Laag %@ / %@" = "Layer %@ / %@";
 "Volledig scherm" = "Full screen";
 "Voorbereiden" = "Preparing";
 "Vul een IP-adres of hostnaam, serienummer en LAN-toegangscode in." = "Enter an IP address or hostname, serial number and LAN access code.";
@@ -422,6 +425,10 @@
 "Verbinding" = "Connection";
 "Hulp bij LAN-bediening" = "LAN control help";
 "Open op de X2D Instellingen → LAN Only en schakel LAN Only in." = "On the X2D touchscreen, open Settings → LAN Only and turn on LAN Only.";
+"Schakel LAN Only in via de instellingen op je printer. De locatie van het menu hangt af van het model." = "Turn on LAN Only in the printer’s settings. The menu location varies by model.";
+"Schakel in hetzelfde menu Developer Mode in om LAN-opdrachten toe te staan." = "In the same menu, turn on Developer Mode to allow LAN commands.";
+"Schakel Developer Mode in het LAN Only-menu in als die optie beschikbaar is. Zo kan Madake LAN-opdrachten sturen." = "Turn on Developer Mode in the LAN Only menu if your printer offers it. This lets Madake send LAN commands.";
+"Kopieer het serienummer van de printer uit de apparaatinformatie op het scherm." = "Copy the printer’s serial number from the device information on its touchscreen.";
 "Zorg dat je iPhone de printer kan bereiken. Noteer IP en Access Code uit het LAN Only-menu." = "Make sure your iPhone can reach the printer. Copy IP and Access Code from the LAN Only menu.";
 "Ga op de X2D naar Instellingen → Device and Serial Number. Gebruik het nummer bij Bambu Lab X2D." = "On the X2D, open Settings → Device and Serial Number. Use the number next to Bambu Lab X2D.";
 "Open de tab Printer in Madake, kies je printermodel, vul deze gegevens in en tik op Verbind." = "In Madake, open the Printer tab, select your printer model, enter those details, and tap Connect.";
@@ -581,4 +588,8 @@
 "Website opslaan" = "Save website";
 "Naam van website" = "Website name";
 "Websiteadres" = "Website address";
+"Niet beschikbaar in deze versie" = "Unavailable in this build";
+"Wis logboek" = "Clear log";
+"Diagnoselogboek wissen?" = "Clear diagnostics log?";
+"Dit wist de opgeslagen meldingen en mislukte prints voor deze printer." = "This clears saved alerts and failed prints for this printer.";
 "Voer een geldig HTTP- of HTTPS-adres in." = "Enter a valid HTTP or HTTPS address.";

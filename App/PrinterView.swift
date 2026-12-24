@@ -16,6 +16,7 @@ struct PrinterView: View {
     var demoModel: String? = nil
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var settingRowHeight: CGFloat = 44
     @Environment(\.printLANAccent) private var accent
     @AppStorage("printLANAccent") private var selectedAccent: PrintLANAccent = .iceBlue
     @AppStorage("printerHost") private var host = ""
@@ -26,6 +27,7 @@ struct PrinterView: View {
     @AppStorage("printLANLiveActivity") private var liveActivity = true
     @AppStorage("printLANPrintAlerts") private var printAlerts = false
     @State private var alertsDenied = false
+    @State private var diagnosticLogToClear: String?
     @State private var autoPlayDismissed = false
     @State private var dashboardWidth: CGFloat = 0
     @State private var externalCamera: ExternalCameraStream?
@@ -80,7 +82,7 @@ struct PrinterView: View {
                 }
                 if let enabled = status.filamentTangleProtection {
                     Toggle(PrinterSetting.tangleDetection.title, isOn: Binding(
-                        get: { enabled }, set: { connection.setPrinterSetting(.tangleDetection, enabled: $0) }
+                        get: { enabled }, set: { connection.setPrinterSetting(.tangleDetection, enabled: $0, model: displayModel) }
                     ))
                     .disabled(!status.isReadyForNewJob)
                 }
@@ -264,6 +266,7 @@ struct PrinterView: View {
                                     showSettings = false
                                 }
                             }
+                            notificationSettings
                             Section(L("Over Madake Slicer")) {
                                 NavigationLink(L("Privacybeleid")) {
                                     MadakeLegalText(title: L("Privacybeleid"), filename: "Privacy.txt")
@@ -281,7 +284,7 @@ struct PrinterView: View {
                         }
                         if !connection.isDemo {
                             Section(L("Verbinding")) {
-                                PrinterLANHelpLink()
+                                PrinterLANHelpLink(model: displayModel)
                                 diagnosticsLogLink
                                 NavigationLink {
                                     SavedPrintsView(connection: connection) { savedJob in
@@ -303,7 +306,6 @@ struct PrinterView: View {
                             }
                             cameraSettings
                         }
-                        if !connection.isDemo { notificationSettings }
                         Section {
                             PrintStartOptionsFields(options: $printDefaults)
                         } header: {
@@ -316,17 +318,7 @@ struct PrinterView: View {
                             settings(status).disabled(connection.phase == .reconnecting)
                             climateSettings(status).disabled(connection.phase == .reconnecting)
                             amsSettings(status)
-                            Section {
-                                ForEach(PrinterSetting.allCases.filter { $0 != .tangleDetection && (!$0.needsAMS || !status.amsUnits.isEmpty) },
-                                        id: \.rawValue) { option in
-                                    printerSettingRow(option, status: status)
-                                }
-                            } header: {
-                                Text(L("Printer"))
-                            } footer: {
-                                Text(L("Beschikbaarheid hangt af van de firmware. Wijzigen kan als de printer gereed is."))
-                            }
-                            .disabled(connection.phase == .reconnecting)
+                            printerSettingsSection(status)
                             Section {
                                 if !connection.isDemo {
                                     LabeledContent("Firmware", value: connection.firmware ?? L("Onbekend"))
@@ -354,9 +346,13 @@ struct PrinterView: View {
             .fullScreenCover(isPresented: $showDemo) { PrinterDemoView() }
             .sheet(item: $selectedHeater) { selection in
                 NavigationStack {
-                    PrinterValueEditor(title: selection.heater.title, unit: "°C", initial: selection.target,
-                                       limit: selection.heater.maximum(for: displayModel), step: 5) { degrees in
-                        connection.setTemperature(selection.heater, degrees: degrees, model: displayModel)
+                    Group {
+                        if let limit = connection.status?.temperatureLimit(selection.heater, model: displayModel) {
+                            PrinterValueEditor(title: selection.heater.title, unit: "°C", initial: selection.target,
+                                               limit: limit, step: 5) { degrees in
+                                connection.setTemperature(selection.heater, degrees: degrees, model: displayModel)
+                            }
+                        }
                     }
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
@@ -624,7 +620,7 @@ struct PrinterView: View {
             switch parameter {
             case "bed": heater = status.bed == nil ? nil : .bed
             case "chamber":
-                heater = status.chamber != nil && (displayModel == "Bambu Lab X2D" || displayModel.hasPrefix("Bambu Lab H2")) ?
+                heater = status.chamber != nil && status.temperatureLimit(.chamber, model: displayModel) != nil ?
                     .chamber : nil
             case "nozzle": heater = status.nozzle == nil ? nil : .nozzle(nil)
             default:
@@ -645,18 +641,40 @@ struct PrinterView: View {
         }
     }
 
+    private func printerSettingsSection(_ status: PrinterStatus) -> some View {
+        let options = PrinterSetting.allCases.filter { $0 != .tangleDetection && (!$0.needsAMS || !status.amsUnits.isEmpty) }
+        return Section {
+            VStack(spacing: 0) {
+                ForEach(options, id: \.rawValue) { option in
+                    if option != options.first { Divider() }
+                    printerSettingRow(option, status: status)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+        } header: {
+            Text(L("Printer"))
+        } footer: {
+            Text(L("Beschikbaarheid hangt af van de firmware. Wijzigen kan als de printer gereed is."))
+        }
+        .disabled(connection.phase == .reconnecting)
+    }
+
     @ViewBuilder
     private func printerSettingRow(_ option: PrinterSetting, status: PrinterStatus) -> some View {
-        if let enabled = status.options[option] {
+        if let enabled = status.settingValue(option, model: displayModel) {
             Button {
-                connection.setPrinterSetting(option, enabled: !enabled)
+                connection.setPrinterSetting(option, enabled: !enabled, model: displayModel)
             } label: {
-                LabeledContent(option.title) {
+                HStack(spacing: 12) {
+                    Text(option.title)
+                    Spacer(minLength: 0)
                     Image(systemName: enabled ? "checkmark.square.fill" : "square")
                         .font(.title3)
                         .foregroundStyle(enabled ? accent.tint : Color.secondary)
                         .accessibilityHidden(true)
                 }
+                .frame(minHeight: settingRowHeight)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -668,11 +686,16 @@ struct PrinterView: View {
     }
 
     private func unknownSettingRow(_ title: String) -> some View {
-        LabeledContent(title) {
-            Label(L("Onbekend"), systemImage: "minus.square")
+        HStack(spacing: 12) {
+            Text(title)
+            Spacer(minLength: 0)
+            Text(L("Onbekend"))
                 .font(.subheadline)
+                .fixedSize(horizontal: true, vertical: false)
         }
+        .frame(height: settingRowHeight)
         .foregroundStyle(.secondary)
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder
@@ -709,7 +732,7 @@ struct PrinterView: View {
             }
             .buttonStyle(PrintLANPrimaryButton())
             .disabled(host.isEmpty || serial.isEmpty || accessCode.isEmpty)
-            PrinterLANHelpLink()
+            PrinterLANHelpLink(model: displayModel)
         } header: {
             Text(L("Verbind via LAN"))
         } footer: {
@@ -902,7 +925,11 @@ struct PrinterView: View {
 
     private var notificationSettings: some View {
         Section {
-            Toggle("Live Activities", isOn: $liveActivity)
+            if PrintUpdates.supportsLiveActivities {
+                Toggle("Live Activities", isOn: $liveActivity)
+            } else {
+                LabeledContent("Live Activities", value: L("Niet beschikbaar in deze versie"))
+            }
             Toggle(L("Printmeldingen"), isOn: Binding(get: { printAlerts }, set: { enabled in
                 if enabled {
                     Task {
@@ -1346,7 +1373,7 @@ struct PrinterView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(feedback == .ended ? PrintLANTheme.status :
                         feedback == .waiting ? Color.secondary : Color.red)
-                if feedback == .rejected { PrinterLANHelpLink().font(.footnote) }
+                if feedback == .rejected { PrinterLANHelpLink(model: displayModel).font(.footnote) }
             }
             if connection.phase == .reconnecting {
                 Label(L("Opnieuw verbinden · laatst bekende status"), systemImage: "arrow.clockwise")
@@ -1446,6 +1473,21 @@ struct PrinterView: View {
             .navigationTitle(L("Diagnoselogboek"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(L("Wis logboek"), systemImage: "trash") { diagnosticLogToClear = diagnosticSerial }
+                        .disabled(entries.isEmpty && failures.isEmpty)
+                }
+            }
+            .confirmationDialog(L("Diagnoselogboek wissen?"), isPresented: Binding(
+                get: { diagnosticLogToClear != nil },
+                set: { if !$0 { diagnosticLogToClear = nil } }
+            ), titleVisibility: .visible, presenting: diagnosticLogToClear) { printer in
+                Button(L("Wis logboek"), role: .destructive) { connection.clearDiagnosticLog(for: printer) }
+                Button(L("Annuleer"), role: .cancel) {}
+            } message: { _ in
+                Text(L("Dit wist de opgeslagen meldingen en mislukte prints voor deze printer."))
+            }
         } label: {
             Label(L("Diagnoselogboek"), systemImage: "list.bullet.clipboard")
         }
@@ -1620,7 +1662,7 @@ struct PrinterView: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
-                if issue.isCommandVerificationFailure { PrinterLANHelpLink().font(.footnote) }
+                if issue.isCommandVerificationFailure { PrinterLANHelpLink(model: displayModel).font(.footnote) }
             } label: {
                 label()
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1786,10 +1828,12 @@ struct PrinterView: View {
         if let minutes = status.minutesRemaining {
             Text(String(format: L("%@ resterend"), remainingTime(minutes)))
                 .foregroundStyle(.secondary)
-            if status.isPrinting {
-                Text(String(format: L("Verwacht klaar %@"), finishTime(minutes, from: status.remainingReportedAt)))
-                    .foregroundStyle(.secondary)
-            }
+        }
+        if let finish = status.estimatedFinishLabel {
+            Text(finish).foregroundStyle(.secondary)
+        }
+        if let layer = status.layerLabel {
+            Text(layer).foregroundStyle(.secondary)
         }
     }
 
@@ -2090,12 +2134,6 @@ struct PrinterView: View {
         return String(format: L("%@ u %@ min"), String(minutes / 60), String(minutes % 60))
     }
 
-    private func finishTime(_ minutes: Int, from date: Date) -> String {
-        let finish = date.addingTimeInterval(Double(minutes) * 60)
-        return finish.formatted(date: Calendar.current.isDateInToday(finish) ? .omitted : .abbreviated,
-                                time: .shortened)
-    }
-
     private var deviceName: some View {
         let name = displayModel.isEmpty ? "Bambu-printer" : displayModel.replacingOccurrences(of: "Bambu Lab ", with: "")
         let hasMatchingModels = !connection.isDemo && savedPrinters.filter { $0.model == model }.count > 1
@@ -2138,7 +2176,7 @@ struct PrinterView: View {
         }
         return LazyVGrid(columns: columns, alignment: .center, spacing: 6) {
             if let chamber = status.chamber {
-                let adjustable = displayModel == "Bambu Lab X2D" || displayModel.hasPrefix("Bambu Lab H2")
+                let adjustable = status.temperatureLimit(.chamber, model: displayModel) != nil
                 temperatureTile(adjustable ? .chamber : nil, title: L("Kamer"), current: chamber,
                                 target: status.targets[.chamber])
             }
@@ -2174,11 +2212,14 @@ struct PrinterView: View {
 
     @ViewBuilder
     private func temperatureTile(_ heater: PrinterHeater?, title: String, current: Double, target: Int?) -> some View {
+        let editableHeater = heater.flatMap { candidate -> PrinterHeater? in
+            connection.status?.temperatureLimit(candidate, model: displayModel) == nil ? nil : candidate
+        }
         let value = current.formatted(.number.precision(.fractionLength(0)))
         let tile = VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
                 Text(title).lineLimit(1).minimumScaleFactor(0.75)
-                if heater != nil {
+                if editableHeater != nil {
                     Spacer(minLength: 0)
                     Image(systemName: "pencil").accessibilityHidden(true)
                 }
@@ -2195,7 +2236,7 @@ struct PrinterView: View {
         .padding(.vertical, 3)
         .background(PrintLANTheme.surface, in: RoundedRectangle(cornerRadius: 9))
         .accessibilityElement(children: .combine)
-        if let heater {
+        if let heater = editableHeater {
             Button { selectedHeater = HeaterSelection(heater: heater, target: target) } label: { tile }
                 .buttonStyle(.plain)
                 .anchorPreference(key: FilamentAnchors.self, value: .top) { [.nozzle(heater): $0] }
@@ -2242,13 +2283,7 @@ struct PrinterView: View {
                 }
             }
             if status.bed != nil { temperatureControl(.bed, target: status.targets[.bed]) }
-            if let chamber = status.chamber {
-                if displayModel == "Bambu Lab X2D" || displayModel.hasPrefix("Bambu Lab H2") {
-                    temperatureControl(.chamber, target: status.targets[.chamber])
-                } else {
-                    LabeledContent(L("Kamer"), value: "\(Int(chamber)) °C")
-                }
-            }
+            if let chamber = status.chamber { temperatureControl(.chamber, target: status.targets[.chamber], current: Int(chamber)) }
         }
         if !status.fans.isEmpty {
             Section(L("Ventilatoren")) {
@@ -2264,13 +2299,20 @@ struct PrinterView: View {
         }
     }
 
+    @ViewBuilder
     private func temperatureControl(_ heater: PrinterHeater, target: Int?, current: Int? = nil) -> some View {
-        NavigationLink {
-            PrinterValueEditor(title: heater.title, unit: "°C", initial: target,
-                               limit: heater.maximum(for: displayModel), step: 5) { connection.setTemperature(heater, degrees: $0, model: displayModel) }
-        } label: {
-            let values = [current.map(String.init), target.map(String.init)].compactMap { $0 }
-            LabeledContent(heater.title, value: values.isEmpty ? "—" : values.joined(separator: " / ") + " °C")
+        let values = [current.map(String.init), target.map(String.init)].compactMap { $0 }
+        let reading = LabeledContent(heater.title, value: values.isEmpty ? "—" : values.joined(separator: " / ") + " °C")
+        if let limit = connection.status?.temperatureLimit(heater, model: displayModel) {
+            NavigationLink {
+                PrinterValueEditor(title: heater.title, unit: "°C", initial: target, limit: limit, step: 5) {
+                    connection.setTemperature(heater, degrees: $0, model: displayModel)
+                }
+            } label: {
+                reading
+            }
+        } else {
+            reading
         }
     }
 
@@ -2387,6 +2429,9 @@ private struct PrinterValueEditor: View {
     var body: some View {
         Form {
             TextField(unit, text: $input).keyboardType(.numberPad)
+            Text(String(format: L("Maximum: %@ %@"), String(limit), unit))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
             Stepper(L("Waarde") + " " + input + " " + unit, onIncrement: { adjust(step) },
                     onDecrement: { adjust(-step) })
             Button(L("Toepassen"), systemImage: "checkmark") {
@@ -2400,7 +2445,10 @@ private struct PrinterValueEditor: View {
         .onAppear { input = initial.map(String.init) ?? "" }
     }
 
-    private func adjust(_ amount: Int) { input = String(min(limit, max(0, (Int(input) ?? 0) + amount))) }
+    private func adjust(_ amount: Int) {
+        let value = min(limit, max(0, Int(input) ?? 0))
+        input = String(min(limit, max(0, value + amount)))
+    }
 }
 
 private struct PrinterScrollBoundary: UIViewRepresentable {
@@ -2425,18 +2473,25 @@ private struct PrinterScrollBoundary: UIViewRepresentable {
 }
 
 private struct PrinterLANHelpLink: View {
+    let model: String
+
     var body: some View {
         NavigationLink {
             List {
                 Section(L("Verbind via LAN")) {
-                    Label(L("Open op de X2D Instellingen → LAN Only en schakel LAN Only in."),
+                    Label(L(model == "Bambu Lab X2D" ? "Open op de X2D Instellingen → LAN Only en schakel LAN Only in."
+                            : "Schakel LAN Only in via de instellingen op je printer. De locatie van het menu hangt af van het model."),
                           systemImage: "1.circle")
-                    Label(L("Zorg dat je iPhone de printer kan bereiken. Noteer IP en Access Code uit het LAN Only-menu."),
+                    Label(L(model == "Bambu Lab X2D" ? "Schakel in hetzelfde menu Developer Mode in om LAN-opdrachten toe te staan."
+                            : "Schakel Developer Mode in het LAN Only-menu in als die optie beschikbaar is. Zo kan Madake LAN-opdrachten sturen."),
                           systemImage: "2.circle")
-                    Label(L("Ga op de X2D naar Instellingen → Device and Serial Number. Gebruik het nummer bij Bambu Lab X2D."),
+                    Label(L("Zorg dat je iPhone de printer kan bereiken. Noteer IP en Access Code uit het LAN Only-menu."),
                           systemImage: "3.circle")
-                    Label(L("Open de tab Printer in Madake, kies je printermodel, vul deze gegevens in en tik op Verbind."),
+                    Label(L(model == "Bambu Lab X2D" ? "Ga op de X2D naar Instellingen → Device and Serial Number. Gebruik het nummer bij Bambu Lab X2D."
+                            : "Kopieer het serienummer van de printer uit de apparaatinformatie op het scherm."),
                           systemImage: "4.circle")
+                    Label(L("Open de tab Printer in Madake, kies je printermodel, vul deze gegevens in en tik op Verbind."),
+                          systemImage: "5.circle")
                 }
             }
             .navigationTitle(L("Hulp bij LAN-bediening"))
@@ -2488,9 +2543,10 @@ private struct AMSFilamentEditor: View {
     @Environment(\.dismiss) private var dismiss
 
     private var profiles: [AMSFilamentProfile] {
-        let known = AMSFilamentProfile.presets
+        guard let maximum = connection.status?.temperatureLimit(.nozzle(nil), model: model) else { return [] }
+        let known = AMSFilamentProfile.presets.filter { $0.high <= maximum }
         guard let id = slot.profileID, !id.isEmpty, !known.contains(where: { $0.id == id }),
-              let low = slot.low, let high = slot.high, (130...300).contains(low), (low...300).contains(high)
+              let low = slot.low, let high = slot.high, low >= 130, high >= low, high <= maximum
         else { return known }
         let name = [slot.brand, slot.name].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
         return [AMSFilamentProfile(id: id, name: name.isEmpty ? slot.material : name,
@@ -2538,7 +2594,7 @@ private struct AMSFilamentEditor: View {
                     guard let profile = profiles.first(where: { $0.id == selected }),
                           let hex = color.filamentHex else { return }
                     saveFeedback = nil
-                    saveSequence = connection.setFilament(slot, profile: profile, color: hex)
+                    saveSequence = connection.setFilament(slot, profile: profile, color: hex, model: model)
                     if saveSequence == nil {
                         saveFeedback = settingsRestriction ?? L("Instelling kon niet worden verstuurd.")
                         connection.refresh()
@@ -2588,13 +2644,13 @@ private struct AMSFilamentEditor: View {
         }
         .confirmationDialog(L("Laden?"), isPresented: $confirmLoad, titleVisibility: .visible) {
             ForEach(loadActions, id: \.self) { action in
-                Button(action.title) { connection.changeFilament(slot, action: action) }
+                Button(action.title) { connection.changeFilament(slot, action: action, model: model) }
             }
         } message: {
             Text(slot.label(for: model))
         }
         .confirmationDialog(L("Ontladen?"), isPresented: $confirmUnload, titleVisibility: .visible) {
-            Button(L("Ontladen")) { connection.changeFilament(slot, action: .unload) }
+            Button(L("Ontladen")) { connection.changeFilament(slot, action: .unload, model: model) }
                 .disabled(!filamentActions.contains(.unload))
         } message: {
             Text(slot.label(for: model))

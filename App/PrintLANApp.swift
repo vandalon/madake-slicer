@@ -462,13 +462,17 @@ private struct ImportView: View {
             Button(L("Opgeslagen prints"), systemImage: "clock.arrow.circlepath") { showSavedPrints = true }
         }
         Section(L("Zoek 3D-modellen")) {
-            ForEach(ModelSite.builtIn) { site in modelSiteLink(site) }
             ForEach(customModelSites) { site in
                 modelSiteLink(site)
                     .contextMenu {
                         Button(L("Website bewerken"), systemImage: "pencil") { editModelSite(site) }
                         Button(L("Website verwijderen"), systemImage: "trash", role: .destructive) {
-                            saveModelSites(customModelSites.filter { $0.id != site.id })
+                            removeModelSite(site)
+                        }
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(L("Website verwijderen"), systemImage: "trash", role: .destructive) {
+                            removeModelSite(site)
                         }
                     }
             }
@@ -482,6 +486,10 @@ private struct ImportView: View {
 
     private func saveModelSites(_ sites: [ModelSite]) {
         if let data = try? JSONEncoder().encode(sites) { customModelSitesData = data }
+    }
+
+    private func removeModelSite(_ site: ModelSite) {
+        saveModelSites(customModelSites.filter { $0.id != site.id })
     }
 
     private func editModelSite(_ site: ModelSite?) {

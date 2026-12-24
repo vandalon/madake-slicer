@@ -4,6 +4,10 @@ import UserNotifications
 
 @MainActor
 final class PrintUpdates {
+    static var supportsLiveActivities: Bool {
+        Bundle.main.object(forInfoDictionaryKey: "NSSupportsLiveActivities") as? Bool == true
+    }
+
     private var previousState: String?
     private var previousSerial: String?
     private var previousDiagnostics: Set<String> = []
@@ -21,8 +25,9 @@ final class PrintUpdates {
             sendAlert(for: status, previous: previous, serial: serial, printer: printer,
                       freshDiagnostics: freshDiagnostics, stoppedByUser: stoppedByUser)
         }
-        let state = activityState(for: status)
-        let active = status.isPrintInProgress && liveActivity && ActivityAuthorizationInfo().areActivitiesEnabled
+        let state = activityState(for: status, deviceType: String(serial.prefix(3)))
+        let active = status.isPrintInProgress && liveActivity && Self.supportsLiveActivities &&
+            ActivityAuthorizationInfo().areActivitiesEnabled
         let content = ActivityContent(state: state, staleDate: active ? Date().addingTimeInterval(120) : nil)
         let previousDelivery = delivery
         delivery = Task {
@@ -52,13 +57,12 @@ final class PrintUpdates {
         }
     }
 
-    private func activityState(for status: PrinterStatus) -> PrintActivityAttributes.ContentState {
-        let finishAt = status.minutesRemaining.flatMap { minutes in
-            status.isPrinting && (1...10_080).contains(minutes)
-                ? status.remainingReportedAt.addingTimeInterval(Double(minutes) * 60) : nil
-        }
+    private func activityState(for status: PrinterStatus, deviceType: String) -> PrintActivityAttributes.ContentState {
+        let pauseReason = status.isPaused
+            ? status.pauseReason(deviceType: deviceType) ?? L("De printer meldt geen reden voor deze pauze.") : nil
         return .init(status: status.activityLabel, progress: status.progress.map { min(max($0, 0), 100) },
-                     finishAt: finishAt, staleLabel: L("Open Madake om de status te vernieuwen"))
+                     finishAt: status.estimatedFinish, staleLabel: L("Open Madake om de status te vernieuwen"),
+                     layerLabel: status.layerLabel, finishLabel: status.estimatedFinishLabel, pauseReason: pauseReason)
     }
 
     private func sendAlert(for status: PrinterStatus, previous: String, serial: String, printer: String,
