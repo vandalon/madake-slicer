@@ -157,6 +157,19 @@ struct PrinterJob: Identifiable, Sendable {
         let path: String
     }
 
+    struct FilamentAmount: Sendable {
+        var meters: Double?
+        var grams: Double?
+
+        var label: String? {
+            let values = [
+                grams.map { $0.formatted(.number.precision(.fractionLength(0...1))) + " g" },
+                meters.map { $0.formatted(.number.precision(.fractionLength(0...2))) + " m" }
+            ].compactMap { $0 }
+            return values.isEmpty ? nil : values.joined(separator: " · ")
+        }
+    }
+
     let id = UUID()
     let file: URL
     let printerCopy: PrinterCopy?
@@ -166,29 +179,47 @@ struct PrinterJob: Identifiable, Sendable {
     let platePath: String
     let checksum: String
     let nozzleProfile: String?
+    let processProfile: String?
+    let processSettings: [String: String]
     let nozzleDiameters: [Double]
     let filamentCount: Int
     let usedFilaments: [Int]
     let filamentTypes: [String]
     let filamentColors: [String]
+    let filamentAmounts: [Int: FilamentAmount]
     private let filamentNozzleMap: [Int]
     private let physicalExtruderMap: [Int]
     var canStartWithoutAMS: Bool { usedFilaments.count == 1 }
 
     func externalSpoolID(for filament: Int) -> Int? {
-        // Slice metadata names the logical nozzle. The G-code maps it to the
-        // physical extruder, where 0 is main/right and 1 is deputy/left.
         let routes = usedFilaments.compactMap { index -> (filament: Int, extruder: Int)? in
-            guard filamentNozzleMap.indices.contains(index), filamentNozzleMap[index] > 0 else { return nil }
-            let nozzle = filamentNozzleMap[index] - 1
-            guard physicalExtruderMap.indices.contains(nozzle) else { return nil }
-            let extruder = physicalExtruderMap[nozzle]
-            return [0, 1].contains(extruder) ? (index, extruder) : nil
+            physicalExtruder(for: index).map { (index, $0) }
         }
         guard routes.count == usedFilaments.count,
               let extruder = routes.first(where: { $0.filament == filament })?.extruder,
               routes.filter({ $0.extruder == extruder }).count == 1 else { return nil }
-        return extruder == 0 ? PrinterAMSSlot.externalMain : PrinterAMSSlot.externalAuxiliary
+        return extruder == 0 ? PrinterAMSSlot.externalRight : PrinterAMSSlot.externalLeft
+    }
+
+    func matchesPhysicalExtruders(_ assignments: [Int: Int]) -> Bool {
+        assignments.allSatisfy { index, physicalHead in
+            !usedFilaments.contains(index) || physicalExtruder(for: index) == physicalHead
+        }
+    }
+
+    func nozzleTitle(for filament: Int) -> String? {
+        guard PrinterConnection.supportsTwoTools(model) else { return nil }
+        guard let head = physicalExtruder(for: filament) else { return L("Nozzle onbekend") }
+        return PrinterHeater.printHeadTitle(head, model: model)
+    }
+
+    func physicalExtruder(for filament: Int) -> Int? {
+        // The slice metadata names a logical nozzle. The G-code maps it to a physical head.
+        guard filamentNozzleMap.indices.contains(filament), filamentNozzleMap[filament] > 0 else { return nil }
+        let nozzle = filamentNozzleMap[filament] - 1
+        guard physicalExtruderMap.indices.contains(nozzle) else { return nil }
+        let extruder = physicalExtruderMap[nozzle]
+        return [0, 1].contains(extruder) ? extruder : nil
     }
 
     init(file: URL, name: String, retainedFile: ModelFile? = nil, printerCopy: PrinterCopy? = nil) throws {
@@ -226,6 +257,16 @@ struct PrinterJob: Identifiable, Sendable {
         }
 
         let configLines = String(decoding: header, as: UTF8.self).split(whereSeparator: \.isNewline)
+        let configuredKeys: Set<String> = ["layer_height", "wall_loops", "sparse_infill_density",
+                                            "enable_support", "support_type", "brim_type", "curr_bed_type"]
+        var effectiveSettings: [String: String] = [:]
+        for line in configLines.prefix(while: { !$0.contains("CONFIG_BLOCK_END") }) where line.hasPrefix("; ") {
+            guard let separator = line.range(of: " = ") else { continue }
+            let key = String(line[line.index(line.startIndex, offsetBy: 2)..<separator.lowerBound])
+            if configuredKeys.contains(key) {
+                effectiveSettings[key] = String(line[separator.upperBound...])
+            }
+        }
         let mapPrefix = "; physical_extruder_map = "
         let fields = configLines.prefix { !$0.contains("CONFIG_BLOCK_END") }
             .first { $0.hasPrefix(mapPrefix) }?.dropFirst(mapPrefix.count)
@@ -252,6 +293,8 @@ struct PrinterJob: Identifiable, Sendable {
         self.name = name
         self.model = model
         self.nozzleProfile = profile.printer_settings_id
+        self.processProfile = profile.print_settings_id
+        self.processSettings = effectiveSettings
         if profile.nozzleDiameters.isEmpty, let profileName = profile.printer_settings_id,
            let preset = GeometryMachine.all.first(where: { $0.name == profileName && $0.printer_model == model }) {
             self.nozzleDiameters = preset.nozzle_diameter.compactMap(Double.init)
@@ -269,6 +312,13 @@ struct PrinterJob: Identifiable, Sendable {
         }
         let used = measuredFilaments.isEmpty ? plateMetadata.usedFilaments.sorted() : measuredFilaments
         self.usedFilaments = used
+        self.filamentAmounts = Dictionary(uniqueKeysWithValues: used.map { index in
+            let meters = length.indices.contains(index) && length[index] > 0
+                ? length[index] / 1000 : plateMetadata.filamentAmounts[index]?.meters
+            let grams = weight.indices.contains(index) && weight[index] > 0
+                ? weight[index] : plateMetadata.filamentAmounts[index]?.grams
+            return (index, FilamentAmount(meters: meters, grams: grams))
+        })
         self.filamentCount = measuredFilaments.isEmpty
             ? max(measuredCount, min(64, profile.filament_type?.count ?? 0), (used.last ?? -1) + 1)
             : measuredCount
@@ -287,6 +337,13 @@ struct PrinterJob: Identifiable, Sendable {
         guard let plate else { return nil }
         let metadata = sliceMetadata(archive: archive, platePath: plate.path)
         return readPlate(archive: archive, platePath: plate.path, metadataParts: metadata.parts)
+    }
+
+    func extractGCode(to destination: URL) throws {
+        let archive = try Archive(url: file, accessMode: .read)
+        guard let entry = archive[platePath], Self.isSlicedPlate(entry) else { throw CocoaError(.fileReadCorruptFile) }
+        guard entry.uncompressedSize <= 160 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
+        _ = try archive.extract(entry, to: destination)
     }
 
     static func savedThumbnail(file: URL) throws -> CGImage? {
@@ -375,6 +432,7 @@ struct PrinterJob: Identifiable, Sendable {
         var parts: [Part] = []
         var filamentMap: [Int]?
         var usedFilaments: Set<Int> = []
+        var filamentAmounts: [Int: FilamentAmount] = [:]
     }
 
     private static func sliceMetadata(archive: Archive, platePath: String) -> SlicePlateMetadata {
@@ -431,11 +489,13 @@ struct PrinterJob: Identifiable, Sendable {
             } else if inPlate, name == "object", let id = attributes["identify_id"].flatMap(Int.init) {
                 current.parts.append(Part(id: id, name: attributes["name"]))
             } else if inPlate, name == "filament", let id = attributes["id"].flatMap(Int.init), (1...64).contains(id) {
-                let usedAmount = ["used_m", "used_g"].compactMap { attributes[$0].flatMap(Double.init) }
+                let meters = attributes["used_m"].flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+                let grams = attributes["used_g"].flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
                 let markedUsed = ["used_for_object", "used_for_support", "directly_used"]
                     .contains { attributes[$0] == "true" }
-                if usedAmount.contains(where: { $0.isFinite && $0 > 0 }) || markedUsed {
+                if meters != nil || grams != nil || markedUsed {
                     current.usedFilaments.insert(id - 1)
+                    current.filamentAmounts[id - 1] = FilamentAmount(meters: meters, grams: grams)
                 }
             }
         }
@@ -452,18 +512,20 @@ struct PrinterJob: Identifiable, Sendable {
     private struct Profile: Decodable {
         let printer_model: String?
         let printer_settings_id: String?
+        let print_settings_id: String?
         let filament_type: [String]?
         let filamentColors: [String]
         let nozzleDiameters: [Double]
         let filamentMap: [Int]
         private enum Keys: String, CodingKey {
-            case printer_model, printer_settings_id, filament_type, filament_colour, filament_color, nozzle_diameter, filament_map
+            case printer_model, printer_settings_id, print_settings_id, filament_type, filament_colour, filament_color, nozzle_diameter, filament_map
         }
 
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: Keys.self)
             printer_model = try container.decodeIfPresent(String.self, forKey: .printer_model)
             printer_settings_id = try container.decodeIfPresent(String.self, forKey: .printer_settings_id)
+            print_settings_id = try? container.decode(String.self, forKey: .print_settings_id)
             filament_type = try? container.decode([String].self, forKey: .filament_type)
             filamentColors = (try? container.decode([String].self, forKey: .filament_colour))
                 ?? (try? container.decode([String].self, forKey: .filament_color)) ?? []

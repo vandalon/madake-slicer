@@ -28,12 +28,26 @@ struct PrintLANApp: App {
 
 private struct PrintLANHome: View {
     private enum Tab: String { case projects, printer }
+    private struct QueuedUpload {
+        let jobID: UUID
+        let printerSerial: String
+    }
+
     @Environment(\.printLANAccent) private var accent
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("printLANLastTab") private var tab: Tab = .projects
     @AppStorage("printerSerial") private var printerSerial = ""
+    @AppStorage("printerModel") private var printerModel = ""
+    @AppStorage("printerHost") private var printerHost = ""
+    @AppStorage("printerAutoConnect") private var autoConnect = true
     @State private var incomingFile: ModelFile?
     @StateObject private var connection = PrinterConnection()
+    @State private var printUpdates = PrintUpdates()
+    @AppStorage("printLANLiveActivity") private var liveActivity = true
+    @AppStorage("printLANPrintAlerts") private var printAlerts = false
+    @State private var showingPrinterNotice = false
     @State private var pendingJob: PrinterJob?
+    @State private var queuedUpload: QueuedUpload?
     @AppStorage("printLANPrintDefaults") private var printDefaults = PrinterStartOptions()
     @State private var pendingOptions: PrinterStartOptions?
     @State private var pendingAssignments: [Int: Int] = [:]
@@ -41,19 +55,25 @@ private struct PrintLANHome: View {
 
     var body: some View {
         TabView(selection: $tab) {
-            ImportView(incomingFile: $incomingFile, connection: connection, printDefaults: printDefaults) { job, options, assignments in
+            ImportView(incomingFile: $incomingFile, connection: connection, printDefaults: printDefaults,
+                       connectingTitle: PrinterConnection.connectingTitle(model: printerModel, host: printerHost)) { job, options, assignments in
                 pendingJob = job
                 pendingOptions = options
                 pendingAssignments = assignments
-                pendingUseAMS = !assignments.values.contains(AMSAssignmentPicker.externalSpool) &&
+                let usesSingleExternalSpool = job.canStartWithoutAMS && assignments.values.contains {
+                    $0 == AMSAssignmentPicker.externalSpool || PrinterAMSSlot.isExternalID($0)
+                }
+                pendingUseAMS = !usesSingleExternalSpool &&
                     (!pendingAssignments.isEmpty || connection.status?.hasAMS == true)
+                queuedUpload = QueuedUpload(jobID: job.id, printerSerial: connection.selectedPrinterSerial ?? selectedSerial)
                 tab = .printer
+                uploadWhenReady()
             }
                 .tabItem { Label(L("Projecten"), systemImage: "square.stack.3d.up") }
                 .tag(Tab.projects)
             PrinterView(job: $pendingJob, connection: connection, printOptions: $pendingOptions,
                         printDefaults: $printDefaults, assignments: $pendingAssignments, useAMS: $pendingUseAMS,
-                        isActiveTab: tab == .printer)
+                        isActiveTab: tab == .printer, waitingToUpload: pendingJob.map { $0.id == queuedUpload?.jobID } ?? false)
                 .tabItem {
                     Label {
                         Text(L("Printer"))
@@ -65,9 +85,73 @@ private struct PrintLANHome: View {
                 .badge(connection.failureLog(for: printerSerial).first?.dismissed == false ? Text("!") : nil)
         }
         .tint(accent.tint)
+        .task { reconnectIfEnabled() }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active, !connection.isDemo else { return }
+            updatePrintActivity(connection.status)
+            if connection.phase == .connected { connection.refresh() }
+            else { reconnectIfEnabled() }
+        }
+        .onReceive(connection.$status) { status in updatePrintActivity(status) }
+        .onChange(of: liveActivity) { _, _ in updatePrintActivity(connection.status) }
+        .onChange(of: connection.nextPrinterNotice, initial: true) { _, notice in
+            showingPrinterNotice = notice != nil
+        }
+        .sheet(isPresented: $showingPrinterNotice) {
+            PrinterNoticeSheet(connection: connection, deviceType: String(selectedSerial.prefix(3)))
+                .presentationDetents([.medium, .large])
+                .interactiveDismissDisabled()
+        }
+        .onChange(of: canUploadQueuedJob) { _, ready in
+            if ready { uploadWhenReady() }
+        }
+        .onChange(of: selectedSerial) { _, serial in
+            if let queuedUpload, !queuedUpload.printerSerial.isEmpty, queuedUpload.printerSerial != serial {
+                self.queuedUpload = nil
+            }
+        }
+        .onChange(of: pendingJob?.id) { _, id in
+            if queuedUpload?.jobID != id { queuedUpload = nil }
+        }
         .onOpenURL {
             incomingFile = ModelFile($0)
             tab = .projects
+        }
+    }
+
+    private var selectedSerial: String {
+        printerSerial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    private func updatePrintActivity(_ status: PrinterStatus?) {
+        guard let status, let serial = connection.selectedPrinterSerial else { return }
+        let printer = printerModel.isEmpty ? printerHost : printerModel
+        printUpdates.receive(status, serial: serial, printer: printer, canStartActivity: scenePhase == .active,
+                             liveActivity: liveActivity, alerts: printAlerts, stoppedByUser: connection.stopFeedback == .ended)
+    }
+
+    private func reconnectIfEnabled() {
+        guard autoConnect, !connection.isDemo, connection.phase == .disconnected else { return }
+        let host = printerHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serial = printerSerial.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, !serial.isEmpty else { return }
+        let code = PrinterCodeStore.read(serial: serial)
+        guard !code.isEmpty else { return }
+        connection.connect(host: host, serial: serial, accessCode: code)
+    }
+
+    private var canUploadQueuedJob: Bool {
+        guard let queuedUpload, let pendingJob, queuedUpload.jobID == pendingJob.id,
+              pendingJob.model == printerModel, let serial = connection.endpoint?.serial,
+              connection.uploadingJobID == nil, connection.startingJobID == nil else { return false }
+        return queuedUpload.printerSerial.isEmpty || queuedUpload.printerSerial == serial
+    }
+
+    private func uploadWhenReady() {
+        guard canUploadQueuedJob, let job = pendingJob else { return }
+        queuedUpload = nil
+        if connection.uploadedJobID != job.id {
+            connection.upload(job, configuredModel: printerModel)
         }
     }
 }
@@ -76,12 +160,16 @@ private struct ImportView: View {
     @Binding var incomingFile: ModelFile?
     @ObservedObject var connection: PrinterConnection
     let printDefaults: PrinterStartOptions
+    let connectingTitle: String
     let prepareJob: (PrinterJob, PrinterStartOptions?, [Int: Int]) -> Void
     @State private var showSavedPrints = false
     @State private var savedModels: [URL] = []
     @State private var cacheNotice: String?
     @AppStorage("printerModel") private var pairedModel = ""
+    @AppStorage("printLANCustomModelSites") private var customModelSitesData = Data()
     @State private var browsingSite: ModelSite?
+    @State private var showWebsiteEditor = false
+    @State private var editingWebsite: ModelSite?
     @State private var geometryMachine: GeometryMachine?
     @State private var geometryMaterials: [GeometryMaterial] = []
     @State private var geometryMaterial: GeometryMaterial?
@@ -100,6 +188,10 @@ private struct ImportView: View {
     @State private var layouts: [String: (mode: ProjectPlacement, preview: ProjectPlateLayout)] = [:]
     @State private var excludedParts: [String: Set<Int>] = [:]
     @State private var filamentOverrides: [Int: GeometryMaterial] = [:]
+    @State private var sliceHeads: [String: [Int: SliceHead]] = [:]
+    @State private var processPreset: String?
+    @State private var processOverrides: [SliceOption: String] = [:]
+    @State private var processDefaults: [String: String] = [:]
 
     @State private var projectID = UUID()
     @State private var renderedPlate: (id: String, preview: ProjectPlateRender, excluded: Set<Int>)?
@@ -110,6 +202,23 @@ private struct ImportView: View {
         let projectID: UUID
         let plateID: String
         let excluded: Set<Int>
+    }
+
+    private struct ProcessOptionsRequest: Hashable {
+        let projectID: UUID
+        let plateID: String
+        let preset: String?
+    }
+
+    private enum SliceHead: Int, CaseIterable {
+        case project = -1, main = 1, auxiliary = 0
+
+        func title(for model: String) -> String {
+            switch self {
+            case .project: L("Projecttoewijzing behouden")
+            case .main, .auxiliary: PrinterHeater.printHeadTitle(rawValue, model: model)
+            }
+        }
     }
 
     private var geometryProfile: GeometrySliceProfile? {
@@ -172,6 +281,8 @@ private struct ImportView: View {
                         LabeledContent(L("Printerprofiel"), value: importedJob.model)
                     }
                     printOptionsSection
+                    SliceSettingsSummary(job: importedJob)
+                    layerReviewLink(job: importedJob)
                     filamentSection(types: importedJob.filamentTypes, colors: importedJob.filamentColors,
                                     indices: importedJob.usedFilaments, job: importedJob)
                     Section {
@@ -194,11 +305,17 @@ private struct ImportView: View {
                         geometryProfileSection
                     }
                     printOptionsSection
+                    sliceSettingsSection(project)
+                    let activeFilaments = projectFilaments(project)
                     if !project.requiresGeometryProfile {
                         placementSection(project)
-                        projectFilamentSection(project)
+                        projectFilamentSection(project, indices: activeFilaments)
+                    }
+                    if let model = projectPrinterModel(project), PrinterConnection.supportsTwoTools(model) {
+                        nozzleSection(project, indices: activeFilaments, model: model)
                     }
                     if let job = generated?.job {
+                        SliceSettingsSummary(job: job)
                         filamentSection(types: job.filamentTypes, colors: job.filamentColors, indices: job.usedFilaments, job: job)
                     } else if let geometryProfile {
                         filamentSection(types: [geometryProfile.material.type], indices: [0])
@@ -206,15 +323,23 @@ private struct ImportView: View {
                         let types = project.filamentTypes.enumerated().map { index, type in
                             filamentOverrides[index]?.type ?? type
                         }
-                        filamentSection(types: types, colors: project.filamentColors, indices: Array(types.indices))
+                        if !activeFilaments.isEmpty {
+                            filamentSection(types: types, colors: project.filamentColors, indices: activeFilaments)
+                        }
                     }
                     Section {
                         if slicing {
                             ProgressView(L("Bouwplaat slicen…"))
                         } else if let generated {
+                            if let estimate = generated.estimatedPrintTime {
+                                LabeledContent(L("Geschatte printtijd"), value: estimate)
+                            }
                             ForEach(generated.warnings, id: \.self) { warning in
                                 Label(warning, systemImage: "exclamationmark.triangle")
                                     .foregroundStyle(.orange)
+                            }
+                            if generated.layerPreview != nil || generated.job != nil {
+                                layerReviewLink(job: generated.job, preview: generated.layerPreview)
                             }
                             if let job = generated.job {
                                 Button(L("Naar printer"), systemImage: "printer") { sendToPrinter(job) }
@@ -266,6 +391,17 @@ private struct ImportView: View {
             .navigationDestination(item: $browsingSite) { site in
                 ModelBrowser(site: site) { incomingFile = $0 }
             }
+            .sheet(isPresented: $showWebsiteEditor) {
+                ModelSiteEditor(site: editingWebsite) { site in
+                    var sites = customModelSites
+                    if let index = sites.firstIndex(where: { $0.id == site.id }) {
+                        sites[index] = site
+                    } else {
+                        sites.append(site)
+                    }
+                    saveModelSites(sites)
+                }
+            }
             .navigationDestination(isPresented: $showSavedPrints) {
                 List {
                     if savedModels.isEmpty {
@@ -293,6 +429,9 @@ private struct ImportView: View {
             }
             .task(id: projectID) {
                 await loadPlateThumbnails()
+            }
+            .task(id: ProcessOptionsRequest(projectID: projectID, plateID: selectedPlate, preset: processPreset)) {
+                await loadProcessDefaults()
             }
             .task { await loadSavedModels() }
             .onChange(of: busy) { _, active in
@@ -323,17 +462,42 @@ private struct ImportView: View {
             Button(L("Opgeslagen prints"), systemImage: "clock.arrow.circlepath") { showSavedPrints = true }
         }
         Section(L("Zoek 3D-modellen")) {
-            ForEach(ModelSite.allCases) { site in
-                Button {
-                    browsingSite = site
-                } label: {
-                    LabeledContent(site.rawValue) {
-                        Image(systemName: "chevron.right")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
+            ForEach(ModelSite.builtIn) { site in modelSiteLink(site) }
+            ForEach(customModelSites) { site in
+                modelSiteLink(site)
+                    .contextMenu {
+                        Button(L("Website bewerken"), systemImage: "pencil") { editModelSite(site) }
+                        Button(L("Website verwijderen"), systemImage: "trash", role: .destructive) {
+                            saveModelSites(customModelSites.filter { $0.id != site.id })
+                        }
                     }
-                }
+            }
+            Button(L("Website toevoegen"), systemImage: "plus") { editModelSite(nil) }
+        }
+    }
+
+    private var customModelSites: [ModelSite] {
+        (try? JSONDecoder().decode([ModelSite].self, from: customModelSitesData)) ?? []
+    }
+
+    private func saveModelSites(_ sites: [ModelSite]) {
+        if let data = try? JSONEncoder().encode(sites) { customModelSitesData = data }
+    }
+
+    private func editModelSite(_ site: ModelSite?) {
+        editingWebsite = site
+        showWebsiteEditor = true
+    }
+
+    private func modelSiteLink(_ site: ModelSite) -> some View {
+        Button {
+            browsingSite = site
+        } label: {
+            LabeledContent(site.name) {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
         }
     }
@@ -352,8 +516,7 @@ private struct ImportView: View {
                     Text(machine.title).tag(machine.id)
                 }
             }
-            if let geometryMachine {
-                LabeledContent(L("Printprofiel"), value: geometryMachine.default_print_profile)
+            if geometryMachine != nil {
                 Picker(L("Filamentprofiel"), selection: Binding(
                     get: { geometryMaterial?.id ?? "" },
                     set: { id in
@@ -370,9 +533,93 @@ private struct ImportView: View {
     }
 
     private func selectGeometryMachine(_ machine: GeometryMachine?) {
+        processPreset = nil
+        processOverrides = [:]
         geometryMachine = machine
         geometryMaterials = machine.map(GeometryMaterial.choices) ?? []
         geometryMaterial = geometryMaterials.first
+    }
+
+    private func sliceSettingsSection(_ project: PrintProject) -> some View {
+        let machine = geometryMachine ?? GeometryMachine.all.first { $0.name == project.nozzleProfile }
+        let presets = machine.map { GeometryProcessPreset.choices(for: $0) } ?? []
+        let originalPreset = project.processProfile ?? machine?.default_print_profile ?? L("Projectprofiel behouden")
+        let smallestNozzle = machine?.nozzle_diameter.compactMap(Double.init).min()
+        return Section(L("Slice-instellingen")) {
+            if !presets.isEmpty {
+                Picker(L("Printprofiel"), selection: Binding(
+                    get: { processPreset ?? "" },
+                    set: { choice in
+                        processPreset = choice.isEmpty ? nil : choice
+                        generated = nil
+                        error = nil
+                    }
+                )) {
+                    Text(originalPreset).tag("")
+                    ForEach(presets, id: \.self) { preset in Text(preset).tag(preset) }
+                }
+            } else {
+                LabeledContent(L("Printprofiel"), value: originalPreset)
+            }
+            DisclosureGroup(L("Proces aanpassen")) {
+                ForEach(SliceOption.allCases, id: \.self) { option in
+                    let value = processDefaults[option.rawValue]
+                    let effective = option == .supports && ["1", "true"].contains(value ?? "")
+                        ? processDefaults["support_type"] ?? value : value
+                    Picker(option.title, selection: Binding(
+                        get: { processOverrides[option] ?? "" },
+                        set: { value in
+                            processOverrides[option] = value.isEmpty ? nil : value
+                            generated = nil
+                            error = nil
+                        }
+                    )) {
+                        Text(effective.map { option.label($0) } ?? L("Onbekend")).tag("")
+                        ForEach(option.choices(nozzle: smallestNozzle).filter {
+                            $0 == processOverrides[option] || !option.sameValue($0, as: effective)
+                        }, id: \.self) { value in
+                            Text(option.label(value)).tag(value)
+                        }
+                    }
+                }
+            }
+        }
+        .disabled(busy || (project.requiresGeometryProfile && machine == nil))
+    }
+
+    private func loadProcessDefaults() async {
+        processDefaults = [:]
+        guard OrcaBridge.isAvailable, let project, let projectFile,
+              let plate = project.plates.first(where: { $0.id == selectedPlate }),
+              !project.requiresGeometryProfile || geometryProfile != nil,
+              let profiles = Bundle.main.resourceURL?.appendingPathComponent("OrcaProfiles") else { return }
+        let profile = geometryProfile
+        let preset = processPreset
+        let worker = Task.detached(priority: .userInitiated) {
+            let data = FileManager.default.temporaryDirectory.appendingPathComponent("PrintLANPreview", isDirectory: true)
+            try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+            let url = projectFile.url
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            return try OrcaBridge.options(project: url, plateIndex: plate.engineIndex, geometryProfile: profile?.bridge,
+                                          processPreset: preset, resources: profiles, data: data)
+        }
+        do {
+            let values = try await worker.value
+            guard !Task.isCancelled else { return }
+            processDefaults = values
+        } catch {
+            guard !Task.isCancelled else { return }
+            processDefaults = [:]
+        }
+    }
+
+    private func layerReviewLink(job: PrinterJob?, preview: URL? = nil) -> some View {
+        NavigationLink {
+            ToolpathReview(job: job, previewURL: preview)
+        } label: {
+            Label(L("Bekijk geslicete lagen"), systemImage: "square.stack.3d.up")
+        }
     }
 
     private func invalidateGeometryLayout() {
@@ -397,50 +644,138 @@ private struct ImportView: View {
     }
 
     private func filamentSection(types: [String], colors: [String] = [], indices: [Int], job: PrinterJob? = nil) -> some View {
-        let amsSlots = connection.status?.amsSlots ?? []
+        let model = project.flatMap(projectPrinterModel) ?? pairedModel
+        let hasTwoTools = PrinterConnection.supportsTwoTools(model)
         let sources = Dictionary(uniqueKeysWithValues: indices.map { index in
-            (index, job.map { connection.printSources(for: $0, filament: index) } ?? amsSlots)
+            let tool = sliceHeads[selectedPlate]?[index]?.rawValue
+            let available = job.map { connection.printSources(for: $0, filament: index) } ??
+                (connection.amsSlots(feeding: tool) + (hasTwoTools ? (connection.status?.externalSpools ?? []) : []))
+            return (index, available)
         })
-        let matchingSlots = amsSlots.map { "\($0.id):\($0.material):\($0.color ?? "")" }
+        let matchingSlots = indices.flatMap { index in
+            (sources[index] ?? []).map { "\(index):\($0.id):\($0.material):\($0.color ?? "")" }
+        }
         let requestedMaterials = indices.map { "\($0):\(types.indices.contains($0) ? types[$0] : "")" }
         return Section(L("Filament en AMS")) {
             if indices.isEmpty {
                 Text(L("Geen filamentprofielen gevonden.")).foregroundStyle(.secondary)
             } else {
-                let allowsExternal = indices.count == 1
+                let allowsExternal = indices.count == 1 && (job != nil || !hasTwoTools)
                 let hasSources = sources.values.contains { !$0.isEmpty }
-                if hasSources || allowsExternal {
+                if hasSources || allowsExternal || job != nil {
                     ForEach(indices, id: \.self) { index in
                         let material = types.indices.contains(index) ? types[index] : ""
-                        AMSAssignmentPicker(index: index, material: material, slots: sources[index] ?? [],
-                                            assignments: $assignments, allowsExternal: allowsExternal)
+                        AMSAssignmentPicker(index: index, material: material, model: job?.model ?? pairedModel,
+                                            slots: sources[index] ?? [],
+                                            assignments: $assignments,
+                                            filamentColor: colors.indices.contains(index) ? colors[index] : nil,
+                                            nozzle: job?.nozzleTitle(for: index),
+                                            amount: job?.filamentAmounts[index]?.label, allowsExternal: allowsExternal,
+                                            onSelection: { id in
+                                                guard job == nil, hasTwoTools, let id, PrinterAMSSlot.isExternalID(id) else { return }
+                                                sliceHeads[selectedPlate, default: [:]][index] = id == PrinterAMSSlot.externalLeft ? .main : .auxiliary
+                                                generated = nil
+                                                error = nil
+                                            })
+                            .disabled(job != nil && !hasSources)
                     }
                 }
                 if !hasSources && !allowsExternal {
-                    Text(L("Verbind je printer om spoelen te kiezen.")).foregroundStyle(.secondary)
+                    if connection.phase == .connecting || connection.phase == .reconnecting {
+                        ProgressView(connectingTitle)
+                    } else if connection.phase == .connected {
+                        Text(L("Geen spoelen beschikbaar voor deze nozzle.")).foregroundStyle(.secondary)
+                    } else {
+                        Text(L("Verbind je printer om spoelen te kiezen.")).foregroundStyle(.secondary)
+                    }
                 }
-                if job == nil && indices.count > 1 {
+                if job == nil && indices.count > 1 && !hasTwoTools {
                     Text(L("Slice de bouwplaat om de beschikbare externe spoelen te zien."))
                         .foregroundStyle(.secondary)
                 }
             }
         }
         .onChange(of: [matchingSlots, requestedMaterials, colors], initial: true) {
-            AMSAssignmentPicker.suggest(types: types, colors: colors, indices: indices, slots: amsSlots,
-                                        assignments: &assignments)
+            if let job, connection.status != nil {
+                assignments = spoolAssignments(for: job, sources: sources)
+            } else if job == nil {
+                let amsSources = sources.mapValues { $0.filter { !$0.isExternal } }
+                AMSAssignmentPicker.suggest(types: types, colors: colors, indices: indices, slots: [], sourcesByFilament: amsSources,
+                                            assignments: &assignments)
+            }
         }
         .disabled(busy)
     }
 
+    private func projectFilaments(_ project: PrintProject) -> [Int] {
+        if let job = generated?.job { return job.usedFilaments }
+        if project.requiresGeometryProfile { return geometryProfile == nil ? [] : [0] }
+        let excluded = excludedParts[selectedPlate] ?? []
+        if let renderedPlate, renderedPlate.id == selectedPlate, renderedPlate.excluded == excluded {
+            return renderedPlate.preview.layout.usedFilaments
+        }
+        if excluded.isEmpty, let outline = plateOutlines[selectedPlate] { return outline.usedFilaments }
+        return OrcaBridge.isAvailable && error == nil ? [] : Array(project.filamentTypes.indices)
+    }
+
     @ViewBuilder
-    private func projectFilamentSection(_ project: PrintProject) -> some View {
+    private func nozzleSection(_ project: PrintProject, indices: [Int], model: String) -> some View {
+        if !indices.isEmpty {
+            Section(L("Nozzle per filament")) {
+                ForEach(indices, id: \.self) { index in
+                    let material = filamentOverrides[index]?.type ?? geometryProfile?.material.type ??
+                        (project.filamentTypes.indices.contains(index) ? project.filamentTypes[index] : "")
+                    let color = project.filamentColors.indices.contains(index) ? project.filamentColors[index] : nil
+                    let hasOverrides = !(sliceHeads[selectedPlate] ?? [:]).isEmpty
+                    let defaultTitle = projectNozzleTitle(project, index: index, model: model, hasOverrides: hasOverrides)
+                    Picker(selection: Binding(
+                        get: { sliceHeads[selectedPlate]?[index] ?? .project },
+                        set: { head in
+                            sliceHeads[selectedPlate, default: [:]][index] = head == .project ? nil : head
+                            assignments[index] = nil
+                            generated = nil
+                            error = nil
+                        }
+                    )) {
+                        Text(defaultTitle).tag(SliceHead.project)
+                        ForEach([SliceHead.main, .auxiliary], id: \.self) { head in
+                            Text(head.title(for: model)).tag(head)
+                        }
+                    } label: {
+                        PrintFilamentLabel(index: index, material: material, hexColor: color)
+                    }
+                }
+            }
+            .disabled(busy)
+        }
+    }
+
+    private func projectNozzleTitle(_ project: PrintProject, index: Int, model: String, hasOverrides: Bool) -> String {
+        if let job = generated?.job {
+            return job.nozzleTitle(for: index) ?? L("Nozzle onbekend")
+        }
+        let mode = project.nozzleMappingMode(plateID: selectedPlate)
+        let automatic = !hasOverrides && ["Auto", "Auto For Flush", "Auto For Match"].contains(mode ?? "")
+        if let head = project.projectExtruder(for: index, plateID: selectedPlate) {
+            let title = PrinterHeater.printHeadTitle(head, model: model)
+            return automatic ? String(format: L("%@ · Automatisch"), title) : title
+        }
+        return automatic ? L("Automatisch") : L("Nozzle onbekend")
+    }
+
+    @ViewBuilder
+    private func projectFilamentSection(_ project: PrintProject, indices: [Int]) -> some View {
+        let available = indices.filter { project.filamentTypes.indices.contains($0) }
         if let machine = GeometryMachine.all.first(where: { $0.name == project.nozzleProfile }),
-           !project.filamentTypes.isEmpty {
+           !available.isEmpty {
             let presets = GeometryMaterial.choices(for: machine)
             if !presets.isEmpty {
                 Section(L("Filamentprofielen")) {
-                    ForEach(project.filamentTypes.indices, id: \.self) { index in
+                    ForEach(available, id: \.self) { index in
                         let label = String(format: L("Filament %@ %@"), String(index + 1), project.filamentTypes[index])
+                        let presetName = project.filamentPresets.indices.contains(index) ? project.filamentPresets[index] : ""
+                        let originalTitle = presetName.isEmpty ? L("Onbekend filamentprofiel") :
+                            (presetName.components(separatedBy: " @").first ?? presetName)
                         Picker(label, selection: Binding(
                             get: { filamentOverrides[index]?.name ?? "" },
                             set: { name in
@@ -450,8 +785,10 @@ private struct ImportView: View {
                                 error = nil
                             }
                         )) {
-                            Text(L("Projectprofiel behouden")).tag("")
-                            ForEach(presets) { preset in Text(preset.title).tag(preset.name) }
+                            Text(originalTitle).tag("")
+                            ForEach(presets.filter { $0.name != presetName }) { preset in
+                                Text(preset.title).tag(preset.name)
+                            }
                         }
                     }
                 }
@@ -620,8 +957,9 @@ private struct ImportView: View {
     }
 
     private func placementSection(_ project: PrintProject) -> some View {
+        let status = connection.status
         let palette = PlatePreviewPalette(filaments: project.filamentColors,
-                                         assignments: assignments, slots: connection.status?.amsSlots ?? [])
+                                         assignments: assignments, slots: (status?.amsSlots ?? []) + (status?.externalSpools ?? []))
         return Section(L("Onderdelen op de bouwplaat")) {
             if let renderedPlate, renderedPlate.id == selectedPlate {
                 ProjectSpatialPreview(preview: renderedPlate.preview, palette: palette)
@@ -725,9 +1063,14 @@ private struct ImportView: View {
         layouts = [:]
         excludedParts = [:]
         filamentOverrides = [:]
+        sliceHeads = [:]
         plateOutlines = [:]
         plateThumbnails = [:]
         selectGeometryMachine(nil)
+    }
+
+    private func projectPrinterModel(_ project: PrintProject) -> String? {
+        project.requiresGeometryProfile ? geometryMachine?.printer_model : project.printerModel
     }
 
     private var canSendToPrinter: Bool {
@@ -736,13 +1079,25 @@ private struct ImportView: View {
 
     private func sendToPrinter(_ job: PrinterJob) {
         guard canSendToPrinter else { return }
-        var choices = assignments
-        AMSAssignmentPicker.suggest(types: job.filamentTypes, colors: job.filamentColors, indices: job.usedFilaments,
-                                    slots: connection.status?.amsSlots ?? [], assignments: &choices)
-        prepareJob(job, printOptions, choices.filter { job.usedFilaments.contains($0.key) })
-        if connection.phase == .connected, pairedModel == job.model, connection.uploadedJobID != job.id {
-            connection.upload(job, configuredModel: pairedModel)
+        let sources = Dictionary(uniqueKeysWithValues: job.usedFilaments.map {
+            ($0, connection.printSources(for: job, filament: $0))
+        })
+        prepareJob(job, printOptions, spoolAssignments(for: job, sources: sources))
+    }
+
+    private func spoolAssignments(for job: PrinterJob, sources: [Int: [PrinterAMSSlot]]) -> [Int: Int] {
+        var choices = assignments.filter { index, id in
+            guard job.usedFilaments.contains(index) else { return false }
+            if id == AMSAssignmentPicker.externalSpool { return job.canStartWithoutAMS }
+            guard connection.status != nil else { return true }
+            return job.filamentTypes.indices.contains(index) && (sources[index] ?? []).contains {
+                $0.id == id && $0.material.caseInsensitiveCompare(job.filamentTypes[index]) == .orderedSame
+            }
         }
+        let amsSources = sources.mapValues { $0.filter { !$0.isExternal } }
+        AMSAssignmentPicker.suggest(types: job.filamentTypes, colors: job.filamentColors, indices: job.usedFilaments,
+                                    slots: [], sourcesByFilament: amsSources, assignments: &choices)
+        return choices
     }
 
     private func place(_ mode: ProjectPlacement) {
@@ -950,6 +1305,14 @@ private struct ImportView: View {
         let profile = geometryProfile
         let excluded = excludedParts[plate.id] ?? []
         let filamentPresets = filamentOverrides.mapValues(\.name)
+        let preset = processPreset
+        let options = SliceOption.orcaOptions(processOverrides)
+        let physicalExtruders: [Int: Int]
+        if let model = projectPrinterModel(project), PrinterConnection.supportsTwoTools(model) {
+            physicalExtruders = (sliceHeads[plate.id] ?? [:]).mapValues(\.rawValue)
+        } else {
+            physicalExtruders = [:]
+        }
         let requestID = projectID
         slicing = true
         error = nil
@@ -958,6 +1321,7 @@ private struct ImportView: View {
                 Result {
                     try Self.slice(projectFile, plateIndex: plate.engineIndex, placement: placement,
                                    geometryProfile: profile, excluded: excluded, filamentPresets: filamentPresets,
+                                   physicalExtruders: physicalExtruders, processPreset: preset, processOptions: options,
                                    profiles: profiles, name: plate.name,
                                    producePackage: profile != nil || project.printerModel?.hasPrefix("Bambu Lab ") == true)
                 }
@@ -976,8 +1340,18 @@ private struct ImportView: View {
     private struct SliceOutput {
         let gcode: ModelFile
         let job: PrinterJob?
+        let layerPreview: URL?
         let packageError: String?
         let warnings: [String]
+        let estimatedSeconds: Double
+
+        var estimatedPrintTime: String? {
+            guard estimatedSeconds > 0, let minutes = Int(exactly: (estimatedSeconds / 60).rounded(.up)) else {
+                return nil
+            }
+            if minutes < 60 { return "\(minutes) min" }
+            return String(format: L("%@ u %@ min"), String(minutes / 60), String(minutes % 60))
+        }
     }
 
     nonisolated private static func importFile(_ input: ModelFile) throws -> ImportedFile {
@@ -1000,6 +1374,7 @@ private struct ImportView: View {
     nonisolated private static func slice(
         _ projectFile: ModelFile, plateIndex: Int, placement: OrcaPlacementMode, geometryProfile: GeometrySliceProfile?,
         excluded: Set<Int>, filamentPresets: [Int: String],
+        physicalExtruders: [Int: Int], processPreset: String?, processOptions: [String: String],
         profiles: URL, name: String, producePackage: Bool
     ) throws -> SliceOutput {
         defer { withExtendedLifetime(projectFile) {} }
@@ -1013,32 +1388,49 @@ private struct ImportView: View {
         try files.createDirectory(at: data, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: data) }
         let package = producePackage ? output.appendingPathExtension("3mf") : nil
+        let layerPreview = output.appendingPathExtension("layers")
         var packagingFailure: String?
         var warnings: NSArray?
+        var estimatedSeconds: Double = 0
         do {
             try OrcaBridge.slice(project: projectURL, plateIndex: plateIndex, geometryProfile: geometryProfile?.bridge,
                                  placement: placement, excludedObjects: excluded.sorted().map { NSNumber(value: $0) },
                                  filamentPresets: Dictionary(uniqueKeysWithValues: filamentPresets.map { (NSNumber(value: $0.key), $0.value) }),
+                                 physicalExtruders: Dictionary(uniqueKeysWithValues: physicalExtruders.map {
+                                     (NSNumber(value: $0.key), NSNumber(value: $0.value))
+                                 }),
+                                 processPreset: processPreset, processOptions: processOptions,
                                  resources: profiles,
-                                 data: data, output: output, package: package, warnings: &warnings)
+                                 data: data, output: output, package: package, layerPreview: layerPreview,
+                                 estimatedSeconds: &estimatedSeconds, warnings: &warnings)
         } catch {
             guard files.fileExists(atPath: output.path), package != nil else { throw error }
             packagingFailure = L(error.localizedDescription)
         }
         let messages = warnings as? [String] ?? []
+        let preview = files.fileExists(atPath: layerPreview.path) ? layerPreview : nil
         let size = try output.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard size > 0 else { throw CocoaError(.fileReadCorruptFile) }
         guard let package, packagingFailure == nil else {
             if let package { try? files.removeItem(at: package) }
-            return SliceOutput(gcode: outputFile, job: nil, packageError: packagingFailure, warnings: messages)
+            return SliceOutput(gcode: outputFile, job: nil, layerPreview: preview,
+                               packageError: packagingFailure, warnings: messages, estimatedSeconds: estimatedSeconds)
         }
         do {
             try PrinterJob.completeExportMetadata(at: package, profiles: profiles)
-            return SliceOutput(gcode: outputFile, job: try PrinterJob(file: package, name: name, retainedFile: outputFile),
-                               packageError: nil, warnings: messages)
+            let job = try PrinterJob(file: package, name: name, retainedFile: outputFile)
+            if !job.matchesPhysicalExtruders(physicalExtruders) {
+                try? files.removeItem(at: package)
+                return SliceOutput(gcode: outputFile, job: nil, layerPreview: preview,
+                                   packageError: L("Orca gebruikte de gekozen nozzle niet. Kies een andere nozzle en slice opnieuw."),
+                                   warnings: messages, estimatedSeconds: estimatedSeconds)
+            }
+            return SliceOutput(gcode: outputFile, job: job, layerPreview: preview,
+                               packageError: nil, warnings: messages, estimatedSeconds: estimatedSeconds)
         } catch {
             try? files.removeItem(at: package)
-            return SliceOutput(gcode: outputFile, job: nil, packageError: L(error.localizedDescription), warnings: messages)
+            return SliceOutput(gcode: outputFile, job: nil, layerPreview: preview,
+                               packageError: L(error.localizedDescription), warnings: messages, estimatedSeconds: estimatedSeconds)
         }
     }
 }
@@ -1100,11 +1492,12 @@ private struct ProjectPlateLayout: Decodable, Sendable {
     let objects: [[[Double]]]
     let partNames: [String]
     let fits: Bool
+    let usedFilaments: [Int]
     let plateFilaments: [Int]
     let meshFilaments: [Int]
 }
 
-private struct PlatePreviewPalette: Equatable {
+struct PlatePreviewPalette: Equatable {
     private let colors: [Int: UInt32]
 
     init(filaments: [String], assignments: [Int: Int] = [:], slots: [PrinterAMSSlot] = []) {

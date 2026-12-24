@@ -32,6 +32,15 @@ typedef NS_ENUM(NSInteger, OrcaPlacementMode) {
 
 @property(class, nonatomic, readonly, getter=isAvailable) BOOL available;
 
++ (nullable NSDictionary<NSString *, NSString *> *)projectOptions:(NSURL *)project
+                                                        plateIndex:(NSInteger)plateIndex
+                                                   geometryProfile:(nullable OrcaGeometryProfile *)geometryProfile
+                                                     processPreset:(nullable NSString *)processPreset
+                                                         resources:(NSURL *)resources
+                                                              data:(NSURL *)data
+                                                             error:(NSError **)error
+    NS_SWIFT_NAME(options(project:plateIndex:geometryProfile:processPreset:resources:data:));
+
 + (nullable OrcaPlatePreview *)previewProject:(NSURL *)project
                                     plateIndex:(NSInteger)plateIndex
                                 geometryProfile:(nullable OrcaGeometryProfile *)geometryProfile
@@ -49,13 +58,21 @@ typedef NS_ENUM(NSInteger, OrcaPlacementMode) {
            placement:(OrcaPlacementMode)placement
       excludedObjects:(NSArray<NSNumber *> *)excludedObjects
       filamentPresets:(NSDictionary<NSNumber *, NSString *> *)filamentPresets
+    physicalExtruders:(NSDictionary<NSNumber *, NSNumber *> *)physicalExtruders
+        processPreset:(nullable NSString *)processPreset
+       processOptions:(NSDictionary<NSString *, NSString *> *)processOptions
            resources:(NSURL *)resources
                 data:(NSURL *)data
               output:(NSURL *)output
              package:(nullable NSURL *)package
+       layerPreview:(NSURL *)layerPreview
+   estimatedSeconds:(double * _Nullable)estimatedSeconds
             warnings:(NSArray<NSString *> * _Nullable * _Nullable)warnings
                error:(NSError **)error
-    NS_SWIFT_NAME(slice(project:plateIndex:geometryProfile:placement:excludedObjects:filamentPresets:resources:data:output:package:warnings:));
+    NS_SWIFT_NAME(slice(project:plateIndex:geometryProfile:placement:excludedObjects:filamentPresets:physicalExtruders:processPreset:processOptions:resources:data:output:package:layerPreview:estimatedSeconds:warnings:));
+
++ (BOOL)readGCodePreview:(NSURL *)gcode output:(NSURL *)output error:(NSError **)error
+    NS_SWIFT_NAME(readPreview(gcode:output:));
 
 @end
 

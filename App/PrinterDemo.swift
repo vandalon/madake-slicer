@@ -42,12 +42,12 @@ enum PrinterDemoModel: String, CaseIterable, Identifiable {
             let right = printing ? 48 : 25
             report["device"] = ["extruder": ["info": [
                 ["id": 1, "temp": left, "snow": printing ? 259 : 65535],
-                ["id": 0, "temp": right, "snow": printing ? (self == .x2d ? PrinterAMSSlot.externalAuxiliary << 8 : 1) : 65535]
+                ["id": 0, "temp": right, "snow": printing ? (self == .x2d ? PrinterAMSSlot.externalRight << 8 : 1) : 65535]
             ]]]
             report["chamber_target_temper"] = printing ? 35 : 0
             report["vir_slot"] = [
-                Self.tray(255, material: "PLA", color: "D8DDE5"),
-                Self.tray(254, material: "TPU", color: "656B74")
+                Self.tray(PrinterAMSSlot.externalRight, material: "PLA", color: "D8DDE5"),
+                Self.tray(PrinterAMSSlot.externalLeft, material: "TPU", color: "656B74")
             ]
         } else {
             report["nozzle_temper"] = printing ? 219 : 25

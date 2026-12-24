@@ -29,6 +29,8 @@ git -C "$orca" archive "$ORCA_REVISION" -- . \
     ':(exclude,glob)resources/profiles/BBL/**/*.png' \
     ':(exclude,glob)resources/profiles/BBL/**/*.stl' \
     ':(exclude,glob)resources/profiles/BBL/**/*.svg' | tar -xf - -C "$root/OrcaMobile"
+python3 "$project/Scripts/stage-orca-notice-actions.py" \
+    "$orca/resources/hms" "$root/OrcaMobile/resources/madake_notice_actions.json"
 printf '%s\n' "$ORCA_REVISION" > "$root/OrcaMobile/.madake-orca-revision"
 for patch in "$project"/Scripts/orca-*.patch; do
     (cd "$root/OrcaMobile" && git apply "$patch")

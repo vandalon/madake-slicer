@@ -123,6 +123,41 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
 #endif
 }
 
++ (NSDictionary<NSString *, NSString *> *)projectOptions:(NSURL *)project
+                                                plateIndex:(NSInteger)plateIndex
+                                           geometryProfile:(OrcaGeometryProfile *)geometryProfile
+                                             processPreset:(NSString *)processPreset
+                                                 resources:(NSURL *)resources
+                                                      data:(NSURL *)data
+                                                     error:(NSError **)error {
+    NSString *message = @"Deze build bevat de Orca-engine nog niet.";
+#if PRINTLAN_ORCA
+    @synchronized(self) {
+        try {
+            set_directories(resources.fileSystemRepresentation, data.fileSystemRepresentation);
+            Session session;
+            openPlate(session, project, plateIndex, geometryProfile);
+            if (processPreset.length > 0 && !session.select_preset(PresetKind::Process, processPreset.UTF8String)) {
+                throw std::runtime_error("Orca kon het gekozen printprofiel niet laden.");
+            }
+            NSMutableDictionary<NSString *, NSString *> *options = [NSMutableDictionary dictionary];
+            for (NSString *key in @[@"layer_height", @"wall_loops", @"sparse_infill_density", @"enable_support",
+                                     @"support_type", @"brim_type", @"curr_bed_type"]) {
+                const auto value = session.option(key.UTF8String);
+                if (!value.empty()) options[key] = [NSString stringWithUTF8String:value.c_str()];
+            }
+            return options;
+        } catch (const std::exception& exception) {
+            message = [NSString stringWithUTF8String:exception.what()] ?: message;
+        } catch (...) {
+        }
+    }
+#endif
+    if (error) *error = [NSError errorWithDomain:@"PrintLAN.Orca" code:5
+                                       userInfo:@{NSLocalizedDescriptionKey: message}];
+    return nil;
+}
+
 + (OrcaPlatePreview *)previewProject:(NSURL *)project
                             plateIndex:(NSInteger)plateIndex
                         geometryProfile:(OrcaGeometryProfile *)geometryProfile
@@ -149,6 +184,10 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
             const auto mode = geometryProfile && placement == OrcaPlacementModeOriginal
                 ? Session::PlacementMode::FitOnBed : nativePlacement(placement);
             const auto layout = session.place_current_plate(mode);
+            NSMutableArray<NSNumber *> *usedFilaments = [NSMutableArray array];
+            for (const auto index : session.plate_used_filaments()) {
+                [usedFilaments addObject:@(index)];
+            }
             NSMutableArray<NSData *> *positions = [NSMutableArray array];
             NSMutableArray<NSData *> *normals = [NSMutableArray array];
             NSMutableArray<NSNumber *> *plateFilaments = [NSMutableArray array];
@@ -185,6 +224,7 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
                 @"objects": serializeContours(layout.objects),
                 @"partNames": partNames,
                 @"fits": @(layout.fits),
+                @"usedFilaments": usedFilaments,
                 @"plateFilaments": plateFilaments,
                 @"meshFilaments": meshFilaments
             } options:0 error:error];
@@ -212,10 +252,15 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
            placement:(OrcaPlacementMode)placement
       excludedObjects:(NSArray<NSNumber *> *)excludedObjects
       filamentPresets:(NSDictionary<NSNumber *, NSString *> *)filamentPresets
+    physicalExtruders:(NSDictionary<NSNumber *, NSNumber *> *)physicalExtruders
+        processPreset:(NSString *)processPreset
+       processOptions:(NSDictionary<NSString *, NSString *> *)processOptions
            resources:(NSURL *)resources
                 data:(NSURL *)data
               output:(NSURL *)output
              package:(NSURL *)package
+       layerPreview:(NSURL *)layerPreview
+   estimatedSeconds:(double *)estimatedSeconds
             warnings:(NSArray<NSString *> **)warnings
                error:(NSError **)error {
     NSString *message = @"Deze build bevat de Orca-engine nog niet.";
@@ -226,10 +271,28 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
             set_directories(resources.fileSystemRepresentation, data.fileSystemRepresentation);
             Session session;
             openPlate(session, project, plateIndex, geometryProfile);
+            if (processPreset.length > 0 && !session.select_preset(PresetKind::Process, processPreset.UTF8String)) {
+                throw std::runtime_error("Orca kon het gekozen printprofiel niet laden.");
+            }
+            for (NSString *key in processOptions) {
+                if (!session.set_option(key.UTF8String, processOptions[key].UTF8String)) {
+                    throw std::runtime_error(std::string("Invalid Orca setting: ") + key.UTF8String);
+                }
+            }
             if (excludedObjects.count > 0) excludeObjects(session, printParts(session), excludedObjects);
             for (NSNumber *slot in filamentPresets) {
                 if (!session.select_filament(slot.unsignedIntegerValue, filamentPresets[slot].UTF8String))
                     throw std::runtime_error("Orca kon het gekozen filamentprofiel niet laden.");
+            }
+            if (physicalExtruders.count > 0) {
+                std::vector<std::pair<size_t, int>> assignments;
+                assignments.reserve(physicalExtruders.count);
+                for (NSNumber *slot in physicalExtruders) {
+                    assignments.emplace_back(slot.unsignedIntegerValue, physicalExtruders[slot].intValue);
+                }
+                if (!session.set_plate_filament_extruders(assignments)) {
+                    throw std::runtime_error("De gekozen nozzle is niet beschikbaar in dit printerprofiel.");
+                }
             }
             const auto mode = geometryProfile && placement == OrcaPlacementModeOriginal
                 ? Session::PlacementMode::FitOnBed : nativePlacement(placement);
@@ -253,7 +316,17 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
                     *warnings = messages.array;
                 }
                 const auto gcode = session.export_gcode(output.fileSystemRepresentation);
+                if (estimatedSeconds) *estimatedSeconds = session.statistics().print_time_s;
                 if (package) session.export_bambu_package(package.fileSystemRepresentation, gcode);
+                bool previewReady = false;
+                try {
+                    previewReady = session.export_layer_preview(layerPreview.fileSystemRepresentation);
+                } catch (...) {
+                    // The generated package is still usable if the optional preview fails.
+                }
+                if (!previewReady) {
+                    [[NSFileManager defaultManager] removeItemAtURL:layerPreview error:nil];
+                }
                 return YES;
             }
             if (result.outcome == SliceOutcome::OutOfMemory) {
@@ -274,6 +347,29 @@ static NSArray *serializeContours(const std::vector<Session::PlateLayout::Contou
         *error = [NSError errorWithDomain:@"PrintLAN.Orca" code:1
                                userInfo:@{NSLocalizedDescriptionKey: message}];
     }
+    return NO;
+}
+
++ (BOOL)readGCodePreview:(NSURL *)gcode output:(NSURL *)output error:(NSError **)error {
+    NSString *message = @"Orca kon de lagen niet lezen.";
+#if PRINTLAN_ORCA
+    @synchronized(self) {
+        try {
+            if (Session::read_gcode_preview(gcode.fileSystemRepresentation, output.fileSystemRepresentation, [] {
+                if (os_proc_available_memory() < 160 * 1024 * 1024) {
+                    throw std::runtime_error("De iPhone heeft onvoldoende vrij geheugen voor de laagweergave.");
+                }
+            })) {
+                return YES;
+            }
+        } catch (const std::exception& exception) {
+            message = [NSString stringWithUTF8String:exception.what()] ?: message;
+        } catch (...) {
+        }
+    }
+#endif
+    if (error) *error = [NSError errorWithDomain:@"PrintLAN.Orca" code:4
+                                       userInfo:@{NSLocalizedDescriptionKey: message}];
     return NO;
 }
 

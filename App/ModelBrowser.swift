@@ -2,25 +2,74 @@ import Combine
 import SwiftUI
 import WebKit
 
-enum ModelSite: String, CaseIterable, Identifiable {
-    case makerWorld = "MakerWorld"
-    case printables = "Printables"
-    case thingiverse = "Thingiverse"
-    case thangs = "Thangs"
-    case cults = "Cults3D"
+struct ModelSite: Codable, Hashable, Identifiable {
+    var id = UUID()
+    let name: String
+    let url: URL
 
-    var id: Self { self }
+    static let builtIn: [Self] = [
+        ("MakerWorld", "https://makerworld.com/"),
+        ("Printables", "https://www.printables.com/model"),
+        ("Thingiverse", "https://www.thingiverse.com/search"),
+        ("Thangs", "https://thangs.com/explore"),
+        ("Cults3D", "https://cults3d.com/en/creations/trending?only_free=true")
+    ].compactMap { name, address in
+        webURL(address).map { Self(name: name, url: $0) }
+    }
 
-    var url: URL {
-        let address: String
-        switch self {
-        case .makerWorld: address = "https://makerworld.com/"
-        case .printables: address = "https://www.printables.com/model"
-        case .thingiverse: address = "https://www.thingiverse.com/search"
-        case .thangs: address = "https://thangs.com/explore"
-        case .cults: address = "https://cults3d.com/en/creations/trending?only_free=true"
+    static func webURL(_ address: String) -> URL? {
+        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !address.isEmpty, address.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }
+        let completed = address.contains("://") ? address : "https://" + address
+        guard let components = URLComponents(string: completed), let scheme = components.scheme?.lowercased(),
+              ["https", "http"].contains(scheme), let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil else { return nil }
+        return components.url
+    }
+}
+
+struct ModelSiteEditor: View {
+    let site: ModelSite?
+    let save: (ModelSite) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var address: String
+
+    init(site: ModelSite?, save: @escaping (ModelSite) -> Void) {
+        self.site = site
+        self.save = save
+        _name = State(initialValue: site?.name ?? "")
+        _address = State(initialValue: site?.url.absoluteString ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField(L("Naam van website"), text: $name)
+                TextField(L("Websiteadres"), text: $address, prompt: Text("https://example.com"))
+                    .keyboardType(.URL)
+                    .textContentType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !address.isEmpty, ModelSite.webURL(address) == nil {
+                    Text(L("Voer een geldig HTTP- of HTTPS-adres in.")).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle(L(site == nil ? "Website toevoegen" : "Website bewerken"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(L("Annuleer")) { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L("Website opslaan")) {
+                        guard let url = ModelSite.webURL(address), let host = url.host else { return }
+                        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        save(.init(id: site?.id ?? UUID(), name: title.isEmpty ? host : title, url: url))
+                        dismiss()
+                    }
+                    .disabled(ModelSite.webURL(address) == nil)
+                }
+            }
         }
-        return URL(string: address)!
     }
 }
 
@@ -42,7 +91,7 @@ struct ModelBrowser: View {
     var body: some View {
         ModelWebView(webView: webView, url: site.url,
                      downloadState: { downloading = $0 }, failed: { message = $0 }, finished: handleDownload)
-        .navigationTitle(site.rawValue)
+        .navigationTitle(site.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .onReceive(webView.publisher(for: \.canGoBack)) { canGoBack = $0 }

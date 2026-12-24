@@ -1,6 +1,6 @@
 # App Review notes draft
 
-Madake Slicer prepares and slices 3D models on the iPhone. With compatible Bambu Lab hardware, it can read printer status and send the user's print files and commands over the local network. Madake has no app account. The model sites in Projects are optional.
+Madake Slicer prepares and slices 3D models on the iPhone. With compatible Bambu Lab hardware, it can read printer status and send the user's print files and commands over the local network. Madake has no app account. The model sites in Projects are optional. **Projects → Add website** saves a local shortcut that opens in the built-in WebKit browser.
 
 ## Review without a printer
 
@@ -13,6 +13,8 @@ The sample is an original 15 × 15 × 2 mm rectangle made for review. It can be 
 
 ## Review with a printer
 
-Connect the iPhone and a compatible printer to the same LAN. Put the printer in its supported LAN mode. Open the **Printer** tab and enter the printer model, local IP, serial and LAN access code. Use a disposable review printer credential when providing scripted hardware access.
+Make the compatible printer reachable from the iPhone. Enable LAN Only mode and Developer Mode where the printer requires them for LAN commands. Open the **Printer** tab and enter the printer model, local IP, serial and LAN access code. Use a disposable review printer credential when providing scripted hardware access.
+
+With a print in progress, Madake can start a Live Activity and show progress on the Lock Screen and Dynamic Island. **Printer → Options → Notifications** controls Live Activities and optional local alerts. iOS delivers alerts for printer events Madake receives. The app uses no remote push server or background keep-alive.
 
 Attach the recording of a real printer flow to App Review Information before submission. The demo works without hardware and does not transmit printer commands.

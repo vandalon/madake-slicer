@@ -168,7 +168,7 @@ struct PrinterDeviceReport: Decodable {
                 let position = bits & 255
                 if (0...25).contains(unit), (0...3).contains(position) { return unit * 4 + position }
                 if (128...135).contains(unit), position == 0 { return unit }
-                if position == 0, unit == PrinterAMSSlot.externalMain || unit == PrinterAMSSlot.externalAuxiliary { return unit }
+                if position == 0, PrinterAMSSlot.isExternalID(unit) { return unit }
                 return nil
             }
         }
@@ -208,6 +208,13 @@ struct PrinterTemperature {
 
 enum PrinterHeater: Hashable {
     case nozzle(Int?), bed, chamber
+
+    static func printHeadTitle(_ head: Int, model: String) -> String {
+        if model == "Bambu Lab X2D" {
+            return L(head == 1 ? "Links (hoofd)" : "Rechts (hulp)")
+        }
+        return Self.nozzle(head).title
+    }
 
     var title: String {
         switch self {
@@ -284,24 +291,34 @@ struct PrinterAMSSlot: Identifiable {
             color?.uppercased() == other.color?.uppercased()
     }
 
-    static let externalMain = 255
-    static let externalAuxiliary = 254
+    static let externalRight = 255
+    static let externalLeft = 254
+    static let singleExternal = 255
+    static let legacyExternalTray = 254
     var isExternal: Bool { Self.isExternalID(id) }
 
-    static func isExternalID(_ id: Int) -> Bool { id == externalMain || id == externalAuxiliary }
+    static func isExternalID(_ id: Int) -> Bool { id == externalRight || id == externalLeft }
+
+    static func mainExternalID(for model: String) -> Int {
+        model == "Bambu Lab X2D" ? externalLeft : externalRight
+    }
+
+    static func externalLocation(_ id: Int, for model: String) -> String {
+        L(id == mainExternalID(for: model) ? "Externe hoofdspoel" : "Externe hulpspoel")
+    }
 
     var filamentChangeTemperature: Int {
         guard let low, let high, (130...350).contains(low), (low...350).contains(high) else { return -1 }
         return (low + high) / 2
     }
 
-    var shortLocation: String {
-        if isExternal { return L(id == Self.externalMain ? "Externe hoofdspoel" : "Externe hulpspoel") }
+    func shortLocation(for model: String) -> String {
+        if isExternal { return Self.externalLocation(id, for: model) }
         return unit >= 128 ? "HT\(unit - 127)" : "A\(unit + 1)-\(slot + 1)"
     }
 
-    var label: String {
-        if isExternal { return shortLocation }
+    func label(for model: String) -> String {
+        if isExternal { return shortLocation(for: model) }
         let location = unit >= 128 ? "AMS HT \(unit - 127)" : "AMS \(unit + 1) · \(L("Slot")) \(slot + 1)"
         return "\(location) · \(material)"
     }
@@ -551,14 +568,22 @@ struct PrinterStatus {
         resumedErrorIDs.contains(issue.id)
     }
 
-    var printFault: PrinterDiagnostic? {
+    private var printDiagnostic: PrinterDiagnostic? {
         [printError, motionError].compactMap { $0 }.first { $0 != 0 }
             .map { PrinterDiagnostic(printError: $0) }
     }
 
+    var printFault: PrinterDiagnostic? {
+        guard let issue = printDiagnostic, issue.severity == .error else { return nil }
+        return issue
+    }
+
+    var printWasCanceled: Bool { state == "FAILED" && printDiagnostic?.isPrintCancellation == true }
+    var filamentPrompt: PrinterFilamentPrompt? { printDiagnostic?.filamentPrompt }
+
     var reportedDiagnostics: [PrinterDiagnostic] {
         var issues = hmsDiagnostics.sorted { $0.severity.rawValue < $1.severity.rawValue }
-        if let printFault { issues.insert(printFault, at: 0) }
+        if let printDiagnostic, !printDiagnostic.isPrintCancellation { issues.insert(printDiagnostic, at: 0) }
         var seen = Set<String>()
         return issues.filter { seen.insert($0.id).inserted }
     }
@@ -649,6 +674,15 @@ struct PrinterStatus {
         }
     }
 
+    func amsUnit(_ unit: Int, canFeedTool tool: Int) -> Bool {
+        guard let bits = amsUnits.first(where: { $0.unitID == unit })?.info?.bits else { return true }
+        let boundTool = Int((bits >> 8) & 15)
+        if boundTool == 14 {
+            return hasFilamentTrackSwitch && [0, 1].contains((bits >> 24) & 15)
+        }
+        return boundTool == tool
+    }
+
     var isChangingFilament: Bool {
         packedExtruderBusy || [1, 2, 4, 7, 16].contains(amsActivity ?? 0)
     }
@@ -666,8 +700,8 @@ struct PrinterStatus {
         if let currentLegacySlot { return currentLegacySlot }
         // Older single-extruder printers can report only the filament sensor with no AMS.
         return legacyFilamentPresent == true && amsUnits.isEmpty &&
-            externalSpools.contains(where: { $0.id == PrinterAMSSlot.externalMain })
-            ? PrinterAMSSlot.externalMain : nil
+            externalSpools.contains(where: { $0.id == PrinterAMSSlot.singleExternal })
+            ? PrinterAMSSlot.singleExternal : nil
     }
 
     var loadedSpoolIDs: Set<Int> {
@@ -691,6 +725,7 @@ struct PrinterStatus {
         case "PREPARE": L("Voorbereiden")
         case "PAUSE": L("Gepauzeerd")
         case "FINISH": L("Afgerond")
+        case "FAILED" where printWasCanceled: L("Print gestopt")
         case "FAILED": L(isReadyForNewJob ? "Gereed · vorige print mislukt" : "Mislukt")
         case .some(let state): state
         case nil: L("Status onbekend")
@@ -937,8 +972,8 @@ struct PrinterStatus {
             nozzleDiameter = reading.value.flatMap { (0.1...2).contains($0) ? $0 : nil }
         }
         if let raw = report.ams?.tray_now?.value, raw.rounded() == raw {
-            if raw == Double(PrinterAMSSlot.externalAuxiliary) {
-                currentLegacySlot = PrinterAMSSlot.externalMain
+            if raw == Double(PrinterAMSSlot.legacyExternalTray) {
+                currentLegacySlot = PrinterAMSSlot.singleExternal
             } else {
                 currentLegacySlot = (0...103).contains(raw) || (128...135).contains(raw) ? Int(raw) : nil
             }
@@ -1150,7 +1185,7 @@ struct PrinterReport: Decodable {
                 return Slot.isExternalID(id) ? (id, tray) : nil
             }
         } else if let externalTray {
-            entries = [(Slot.externalMain, externalTray)]
+            entries = [(Slot.singleExternal, externalTray)]
         } else {
             return nil
         }
@@ -1306,6 +1341,13 @@ enum PrinterFilamentAction: Hashable {
 @MainActor
 final class PrinterConnection: NSObject, ObservableObject, @preconcurrency CocoaMQTTDelegate {
     enum Phase { case disconnected, connecting, connected, reconnecting }
+
+    static func connectingTitle(model: String, host: String) -> String {
+        let modelName = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = modelName.isEmpty ? host.trimmingCharacters(in: .whitespacesAndNewlines) : modelName
+        return name.isEmpty ? L("Verbinden met printer…") : String(format: L("Verbinden met %@…"), name)
+    }
+
     enum StopFeedback {
         case waiting, rejected, unconfirmed, ended
 
@@ -1322,6 +1364,17 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
     @Published private(set) var stopFeedback: StopFeedback?
     private var stopSequenceID: String?
     private var stopTimeout: Task<Void, Never>?
+    @Published private var pendingNoticeResponse: (sequence: String, command: String, issue: PrinterDiagnostic)?
+    @Published private var noticeResponseFailure: (issue: PrinterDiagnostic, text: String)?
+    private var promptTimeout: Task<Void, Never>?
+    @Published private var printerNotices: [PrinterDiagnostic] = []
+
+    var isAnsweringPrinterNotice: Bool { pendingNoticeResponse != nil }
+    var nextPrinterNotice: PrinterDiagnostic? { printerNotices.first }
+
+    func noticeFeedback(for issue: PrinterDiagnostic) -> String? {
+        noticeResponseFailure?.issue == issue ? noticeResponseFailure?.text : nil
+    }
 
     @Published private(set) var phase: Phase = .disconnected
     @Published private(set) var status: PrinterStatus?
@@ -1347,6 +1400,7 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
     }
 
     @Published private(set) var uploadingJobID: UUID?
+    @Published private(set) var uploadAttemptJobID: UUID?
     @Published private(set) var uploadProgress: Progress?
     @Published private(set) var uploadedJobID: UUID?
     @Published private(set) var startingJobID: UUID?
@@ -1489,12 +1543,17 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
     }
 
     func diagnosticLog(for serial: String) -> [PrinterDiagnosticLogEntry] {
-        diagnosticLogs[serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()] ?? []
+        let entries = diagnosticLogs[serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()] ?? []
+        return entries.filter { !$0.diagnostic.isPrintCancellation }
     }
 
     func failureLog(for serial: String) -> [PrinterFailureLogEntry] {
         guard !isDemo else { return [] }
-        return failureLogs[serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()] ?? []
+        let entries = failureLogs[serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()] ?? []
+        return entries.filter { entry in
+            entry.fault?.isPrintCancellation != true &&
+                (entry.fault?.filamentPrompt == nil || !entry.relatedErrors.isEmpty)
+        }
     }
 
     func dismissFailure(_ id: UUID, for serial: String) {
@@ -1505,9 +1564,10 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         saveFailures(entries, for: printer)
     }
 
-    private func recordFailedPrint(_ snapshot: PrinterStatus, previous: PrinterStatus?) {
+    private func recordFailedPrint(_ snapshot: PrinterStatus, previous: PrinterStatus?, isFullStatus: Bool) {
         let printer = deviceSerial.uppercased()
-        guard !isDemo, !printer.isEmpty, snapshot.state == "FAILED" else { return }
+        guard !isDemo, !printer.isEmpty, snapshot.state == "FAILED", !snapshot.printWasCanceled,
+              stopFeedback != .ended || snapshot.printFault != nil else { return }
         let jobID = snapshot.subtaskID.flatMap { $0.isEmpty || $0 == "0" ? nil : $0 }
         let filename = [snapshot.file, snapshot.gcodeFile, snapshot.reportedFile]
             .compactMap { $0 }.first { !$0.isEmpty }
@@ -1527,7 +1587,8 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
             return reportingFailure && issue.isHMS && issue.severity == .error &&
                 !issue.isCommandVerificationFailure && !(previous?.reportedDiagnostics.contains(issue) ?? false)
         }
-        var entries = failureLogs[printer] ?? []
+        guard isFullStatus || fault != nil || !related.isEmpty else { return }
+        var entries = failureLog(for: printer)
         if !wasActive, let latest = entries.first, latest.matches(jobID: jobID, filename: filename) {
             let resolvedID = latest.jobID ?? jobID
             let resolvedFilename = latest.filename ?? filename
@@ -1573,6 +1634,36 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         }
     }
 
+    func dismissPrinterNotice(_ issue: PrinterDiagnostic) {
+        printerNotices.removeAll { $0 == issue }
+    }
+
+    func showCurrentFilamentNotice() {
+        guard let status, let prompt = status.filamentPrompt,
+              let notice = status.reportedDiagnostics.first(where: { $0.filamentPrompt == prompt }) else { return }
+        printerNotices = [notice] + printerNotices.filter { $0 != notice }
+    }
+
+    private func capturePrinterNotices(_ snapshot: PrinterStatus, previous: PrinterStatus?) {
+        let currentPrompt = snapshot.filamentPrompt
+        let pending = printerNotices.filter { $0.filamentPrompt == nil || $0.filamentPrompt == currentPrompt }
+        let deviceType = String(deviceSerial.prefix(3))
+        let hasSpaghettiPrintNotice = snapshot.diagnostics.contains { $0.code == "03008003" }
+        let fresh = snapshot.diagnostics.filter { issue in
+            guard snapshot.showsDiagnostic(issue), !issue.isCommandVerificationFailure,
+                  !(hasSpaghettiPrintNotice && issue.code == "0C00030000030008"),
+                  issue.message(deviceType: deviceType) != nil,
+                  !pending.contains(issue) else { return false }
+            // Initial HMS reports can include retained events from before the app connected.
+            guard !issue.isHMS || previous != nil else { return false }
+            return !(previous?.reportedDiagnostics.contains(issue) ?? false)
+        }
+        let prompts = fresh.filter { $0.filamentPrompt != nil }
+        let otherNotices = fresh.filter { $0.filamentPrompt == nil }
+        let updated = Array((prompts + pending + otherNotices).prefix(50))
+        if updated != printerNotices { printerNotices = updated }
+    }
+
     private func saveDiagnosticDismissals(from snapshot: PrinterStatus) {
         let printer = deviceSerial.uppercased()
         let dismissals = snapshot.dismissedDiagnostics
@@ -1597,11 +1688,92 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         switch command {
         case .stop:
             return
-        case .pause where !status.isPrinting, .resume where !status.isPaused:
+        case .pause where !status.isPrinting, .resume where !status.isPaused || status.filamentPrompt != nil:
             return
         default:
             publish(section: "print", command: command.rawValue)
         }
+    }
+
+    func noticeActions(for issue: PrinterDiagnostic) -> [PrinterNoticeAction] {
+        guard let status, status.diagnostics.contains(issue) else { return [] }
+        return OrcaNoticeActions.actions(for: issue, deviceType: String(deviceSerial.prefix(3))).filter { action in
+            if action.resumesPrint {
+                return !issue.isHMS && status.isPaused && status.subtaskID.map { !$0.isEmpty && $0 != "0" } == true
+            }
+            if action == .stopPrint { return status.controlJobID != nil && status.isPrintInProgress }
+            if action == .acknowledge { return !issue.isHMS }
+            return true
+        }
+    }
+
+    func answerPrinterNotice(_ issue: PrinterDiagnostic, action: PrinterNoticeAction) {
+        guard !isDemo, stopFeedback != .waiting, pendingNoticeResponse == nil, action != .help,
+              noticeActions(for: issue).contains(action) else { return }
+        guard let status = recentStatus() else {
+            noticeResponseFailure = message.map { (issue, $0) }
+            refresh()
+            return
+        }
+        noticeResponseFailure = nil
+        if action == .stopPrint, let jobID = status.controlJobID {
+            stop(jobID: jobID)
+            dismissPrinterNotice(issue)
+            return
+        }
+        sequence &+= 1
+        let sequenceID = String(sequence)
+        let request: NoticeRequest
+        switch action {
+        case .confirmExtrusion, .retryExtrusion, .continueFilament, .retry, .abortFilament:
+            let parameter = action == .confirmExtrusion ? "done" : action == .abortFilament ? "abort" : "resume"
+            request = NoticeRequest(command: "ams_control", sequence_id: sequenceID, param: parameter)
+        case .acknowledge:
+            guard let code = UInt32(issue.code, radix: 16) else { return }
+            request = NoticeRequest(command: "clean_print_error", sequence_id: sequenceID,
+                                    subtask_id: status.subtaskID ?? "", print_error: code)
+        case .recheckNozzle:
+            request = NoticeRequest(command: "refresh_nozzle", sequence_id: sequenceID)
+        case .resumePrint, .resumeWithDefects, .problemSolved, .filamentLoaded:
+            guard let code = UInt32(issue.code, radix: 16), let job = status.subtaskID else { return }
+            request = NoticeRequest(command: "resume", sequence_id: sequenceID,
+                                    param: "reserve", err: String(code), job_id: job)
+        case .stopPrint, .help:
+            return
+        }
+        guard publish(["print": request], qos: .qos1) else {
+            noticeResponseFailure = message.map { (issue, $0) }
+            return
+        }
+        pendingNoticeResponse = (sequenceID, request.command, issue)
+        refresh()
+        promptTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            guard let self, self.pendingNoticeResponse?.sequence == sequenceID else { return }
+            self.finishPromptAnswer(L("De printer heeft geen volgende stap gemeld. Controleer het printerscherm."))
+            self.refresh()
+        }
+    }
+
+    private struct NoticeRequest: Encodable {
+        let command: String
+        let sequence_id: String
+        var param: String?
+        var err: String?
+        var job_id: String?
+        var subtask_id: String?
+        var print_error: UInt32?
+    }
+
+    private func finishPromptAnswer(_ error: String? = nil) {
+        promptTimeout?.cancel()
+        promptTimeout = nil
+        if let error, let pending = pendingNoticeResponse {
+            noticeResponseFailure = (pending.issue, error)
+        } else {
+            noticeResponseFailure = nil
+        }
+        pendingNoticeResponse = nil
     }
 
     func stop(jobID: UUID) {
@@ -1716,7 +1888,7 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         bedTemperatureMessage = message
     }
 
-    static func supportsTwoTools(_ model: String) -> Bool {
+    nonisolated static func supportsTwoTools(_ model: String) -> Bool {
         model == "Bambu Lab X2D" || model.hasPrefix("Bambu Lab H2D") || model == "Bambu Lab H2C"
     }
 
@@ -1841,7 +2013,7 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         case .load(let destination):
             tool = destination
             unit = current.isExternal && !status.usesNewFilamentProtocol
-                ? PrinterAMSSlot.externalAuxiliary : current.unit
+                ? PrinterAMSSlot.legacyExternalTray : current.unit
             target = unit < 16 ? unit * 4 + current.slot : unit
             position = current.slot
             let previous = destination.flatMap { status.filamentInTool($0) } ??
@@ -1912,7 +2084,7 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         guard spoolSaveSequence == nil, spoolSettingsRestriction(for: slot) == nil,
               hex.range(of: "^[0-9A-Fa-f]{6}$", options: .regularExpression) != nil else { return nil }
         var fields: [String: Any] = [
-            "ams_id": slot.unit, "slot_id": slot.slot, "tray_id": slot.isExternal ? PrinterAMSSlot.externalAuxiliary : slot.slot,
+            "ams_id": slot.unit, "slot_id": slot.slot, "tray_id": slot.isExternal ? PrinterAMSSlot.legacyExternalTray : slot.slot,
             "tray_id_name": profile.name, "tray_info_idx": profile.id, "tray_type": profile.type,
             "tray_color": hex.uppercased() + "FF", "nozzle_temp_min": profile.low,
             "nozzle_temp_max": profile.high
@@ -2243,6 +2415,7 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
 
         let name = "PrintLAN-\(job.id.uuidString).gcode.3mf"
         let progress = Progress(totalUnitCount: -1)
+        uploadAttemptJobID = job.id
         uploadProgress = progress
         uploadingJobID = job.id
         uploadedJobID = nil
@@ -2331,17 +2504,12 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
                 message = L("Controleer de filamenttoewijzing voordat je start.")
                 return
             }
-            guard let external = defaultExternalSpool(for: job, filament: filament) else {
-                message = L("Het printpakket geeft niet aan welke externe spoel bij de nozzle hoort. Slice de bouwplaat opnieuw.")
+            if let restriction = externalPrintRestriction(for: job) {
+                message = restriction
                 return
             }
-            if let spool = status?.externalSpools.first(where: { $0.id == external }), !spool.material.isEmpty,
-               job.filamentTypes.indices.contains(filament),
-               spool.material.caseInsensitiveCompare(job.filamentTypes[filament]) != .orderedSame {
-                message = L("Stel voor de externe spoel hetzelfde materiaal in als in het printpakket.")
-                return
-            }
-            resolved = [filament: external]
+            guard let target = externalPrintTarget(for: job) else { return }
+            resolved = [filament: target.id]
         } else {
             guard canStartWithAssignments(job, assignments: assignments) else {
                 message = L("Controleer de filamenttoewijzing voordat je start.")
@@ -2390,14 +2558,46 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         if Self.supportsTwoTools(job.model) {
             return job.externalSpoolID(for: filament)
         }
-        return job.canStartWithoutAMS ? PrinterAMSSlot.externalMain : nil
+        return job.canStartWithoutAMS ? PrinterAMSSlot.singleExternal : nil
+    }
+
+    func externalPrintTarget(for job: PrinterJob) -> (id: Int, spool: PrinterAMSSlot?, material: String)? {
+        guard job.canStartWithoutAMS, let filament = job.usedFilaments.first,
+              let id = defaultExternalSpool(for: job, filament: filament),
+              job.filamentTypes.indices.contains(filament) else { return nil }
+        return (id, status?.externalSpools.first { $0.id == id }, job.filamentTypes[filament])
+    }
+
+    func externalPrintRestriction(for job: PrinterJob) -> String? {
+        guard let target = externalPrintTarget(for: job) else {
+            return L("Het printpakket geeft niet aan welke externe spoel bij de nozzle hoort. Slice de bouwplaat opnieuw.")
+        }
+        guard let spool = target.spool, !spool.material.isEmpty,
+              spool.material.caseInsensitiveCompare(target.material) != .orderedSame else { return nil }
+        let location = PrinterAMSSlot.externalLocation(target.id, for: job.model)
+        return String(format: L("%@ meldt %@. Het printpakket vraagt om %@."), location, spool.material, target.material)
     }
 
     func printSources(for job: PrinterJob, filament: Int) -> [PrinterAMSSlot] {
         guard let status else { return [] }
         let externalID = defaultExternalSpool(for: job, filament: filament)
         let external = status.externalSpools.filter { $0.id == externalID }
-        return external + status.amsSlots
+        return external + amsPrintSources(for: job, filament: filament)
+    }
+
+    func amsPrintSources(for job: PrinterJob) -> [Int: [PrinterAMSSlot]] {
+        Dictionary(uniqueKeysWithValues: job.usedFilaments.map { ($0, amsPrintSources(for: job, filament: $0)) })
+    }
+
+    private func amsPrintSources(for job: PrinterJob, filament: Int) -> [PrinterAMSSlot] {
+        let tool = Self.supportsTwoTools(job.model) ? job.physicalExtruder(for: filament) : nil
+        return amsSlots(feeding: tool)
+    }
+
+    func amsSlots(feeding tool: Int?) -> [PrinterAMSSlot] {
+        guard let status else { return [] }
+        guard let tool else { return status.amsSlots }
+        return status.amsSlots.filter { status.amsUnit($0.unit, canFeedTool: tool) }
     }
 
     func canStartWithAssignments(_ job: PrinterJob, assignments: [Int: Int]) -> Bool {
@@ -2562,6 +2762,8 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
 
     private func endConnection(_ message: String?) {
         cancelUpload()
+        finishPromptAnswer()
+        printerNotices = []
         reconnectTask?.cancel()
         reconnectTask = nil
         reconnectDelay = 1
@@ -2589,6 +2791,7 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         uploadedJobID = nil
         uploadedName = nil
         phase = .disconnected
+        uploadAttemptJobID = nil
         self.message = message
     }
 
@@ -2644,6 +2847,11 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
            (report.errorNumber?.value ?? 0) != 0 ||
             report.result.map({ $0.lowercased() != "success" }) == true {
             finishStop(.rejected)
+        }
+        if let pending = pendingNoticeResponse, report.command == pending.command, report.sequenceID == pending.sequence,
+           (report.errorNumber?.value ?? 0) != 0 ||
+            report.result.map({ $0.lowercased() != "success" }) == true {
+            finishPromptAnswer(L("De printer heeft het antwoord op de melding geweigerd."))
         }
         if report.command == "gcode_line", let pending = pendingBedTemperature,
            report.sequenceID == pending.sequenceID,
@@ -2722,6 +2930,9 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
             guard snapshot.state != nil else { return }
             incomingStatus = nil
         }
+        if let pending = pendingNoticeResponse, !snapshot.diagnostics.contains(pending.issue) {
+            finishPromptAnswer()
+        }
         if let pending = pendingBedTemperature, report.bedTarget?.value == Double(pending.degrees) {
             finishBedTemperature(String(format: L("Bouwplaat ingesteld op %@ °C."), String(pending.degrees)))
         }
@@ -2777,7 +2988,8 @@ final class PrinterConnection: NSObject, ObservableObject, @preconcurrency Cocoa
         }
         saveDiagnosticDismissals(from: snapshot)
         recordDiagnostics(from: snapshot)
-        recordFailedPrint(snapshot, previous: status)
+        capturePrinterNotices(snapshot, previous: status)
+        recordFailedPrint(snapshot, previous: status, isFullStatus: report.isFullStatus)
         status = snapshot
         reconnectDelay = 1
         phase = .connected

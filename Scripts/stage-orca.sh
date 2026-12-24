@@ -18,6 +18,12 @@ cp "$source/resources/profiles/BBL.json" "$stage/Resources/profiles/"
 cp "$source/resources/info/nozzle_info.json" "$stage/Resources/info/"
 rsync -a --delete-excluded --include='*/' --include='*.json' --exclude='*' \
   "$source/resources/profiles/BBL/" "$stage/Resources/profiles/BBL/"
+if [[ -f "$source/resources/madake_notice_actions.json" ]]; then
+  cp "$source/resources/madake_notice_actions.json" "$stage/Resources/NoticeActions.json"
+else
+  python3 "$project/Scripts/stage-orca-notice-actions.py" \
+    "$source/resources/hms" "$stage/Resources/NoticeActions.json"
+fi
 
 cat > "$stage/Local.xcconfig" <<'CONFIG'
 PRINTLAN_ORCA_DEFINES = PRINTLAN_ORCA=1

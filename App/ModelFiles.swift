@@ -218,6 +218,29 @@ struct GeometryMachine: Identifiable, Sendable {
     }()
 }
 
+struct GeometryProcessPreset: Decodable, Sendable {
+    let name: String
+    let compatible_printers: [String]?
+    let instantiation: String?
+
+    private static let installed: [Self] = {
+        guard let directory = Bundle.main.resourceURL?.appendingPathComponent("OrcaProfiles/profiles/BBL/process"),
+              let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        else { return [] }
+        return files.filter { $0.pathExtension == "json" }.compactMap { file in
+            guard let data = try? Data(contentsOf: file),
+                  let preset = try? JSONDecoder().decode(Self.self, from: data), preset.instantiation == "true"
+            else { return nil }
+            return preset
+        }
+    }()
+
+    static func choices(for machine: GeometryMachine) -> [String] {
+        let compatible = installed.filter { $0.compatible_printers?.contains(machine.name) == true }.map(\.name)
+        return Set(compatible + [machine.default_print_profile]).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+}
+
 struct GeometryMaterial: Identifiable, Sendable {
     let name: String
     let type: String

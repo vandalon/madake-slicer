@@ -1,0 +1,138 @@
+diff --git a/src/mobile/core/Session.hpp b/src/mobile/core/Session.hpp
+--- a/src/mobile/core/Session.hpp
++++ b/src/mobile/core/Session.hpp
+@@ -6,6 +6,7 @@
+ #include <functional>
+ #include <memory>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ // A slicing session: the presets, the model and the print of one project.
+@@ -300,6 +301,9 @@
+     // the serialized form libslic3r uses in its config files ("0.2", "1,2,3", "nil").
+     std::string              option(const std::string& key) const;
+     bool                     set_option(const std::string& key, const std::string& value);
++    // Filament indices are zero-based. Unspecified slots keep their project mapping.
++    bool                     set_plate_filament_extruders(const std::vector<std::pair<size_t, int>>& assignments);
++    std::vector<unsigned int> plate_used_filaments() const;
+     // Keys whose edited value differs from the selected preset, per kind.
+     std::vector<std::string> modified_options(PresetKind kind) const;
+     void                     discard_modified_options(PresetKind kind);
+diff --git a/src/mobile/core/Session.cpp b/src/mobile/core/Session.cpp
+--- a/src/mobile/core/Session.cpp
++++ b/src/mobile/core/Session.cpp
+@@ -67,6 +67,8 @@
+         Print                print;
+         GCodeProcessorResult gcode_result;
+         UndoStack            undo;
++        std::vector<int>     filament_map;
++        std::vector<int>     filament_volume_map;
+         bool                 sliced   = false;
+         bool                 exported = false;
+     };
+@@ -528,6 +530,78 @@
+     return true;
+ }
+ 
++bool Session::set_plate_filament_extruders(const std::vector<std::pair<size_t, int>>& assignments)
++{
++    Impl& im = *m_impl;
++    const auto config = im.bundle.full_config(false);
++    const auto* physical_map = config.option<ConfigOptionInts>("physical_extruder_map");
++    const auto filament_count = im.bundle.filament_presets.size();
++    if (!physical_map || physical_map->values.empty() || filament_count == 0)
++        return false;
++    const auto& ids = physical_map->values;
++
++    const auto& plate = im.current();
++    auto map = plate.filament_map.size() == filament_count
++        ? plate.filament_map : config.option<ConfigOptionInts>("filament_map")->values;
++    auto volume_map = plate.filament_volume_map.size() == filament_count
++        ? plate.filament_volume_map : config.option<ConfigOptionInts>("filament_volume_map")->values;
++    map.resize(filament_count, 1);
++    volume_map.resize(filament_count, nvtStandard);
++    const auto* volumes = config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type");
++    for (const auto& [filament, physical_extruder] : assignments) {
++        const auto nozzle = std::find(ids.begin(), ids.end(), physical_extruder);
++        if (filament >= filament_count || nozzle == ids.end())
++            return false;
++        const size_t logical_nozzle = nozzle - ids.begin();
++        map[filament] = static_cast<int>(logical_nozzle) + 1;
++        volume_map[filament] = volumes && logical_nozzle < volumes->values.size()
++            ? volumes->values[logical_nozzle] : nvtStandard;
++    }
++
++    auto& project = im.bundle.project_config;
++    project.option<ConfigOptionInts>("filament_map", true)->values = std::move(map);
++    project.option<ConfigOptionInts>("filament_volume_map", true)->values = std::move(volume_map);
++    project.option<ConfigOptionEnum<FilamentMapMode>>("filament_map_mode", true)->value = fmmManual;
++    im.current().sliced = false;
++    return true;
++}
++
++std::vector<unsigned int> Session::plate_used_filaments() const
++{
++    const Impl& im = *m_impl;
++    const auto config = im.bundle.full_config(false);
++    std::set<unsigned int> used;
++    auto add_filament = [&used](int one_based) {
++        if (one_based > 0) used.insert(static_cast<unsigned int>(one_based - 1));
++    };
++    for (ModelObject* object : im.current().model.objects) {
++        if (!object->printable || std::none_of(object->instances.begin(), object->instances.end(),
++                [](const ModelInstance* instance) { return instance->printable; }))
++            continue;
++        for (const ModelVolume* volume : object->volumes) {
++            if (!volume->is_model_part() && !(volume->is_modifier() && volume->config.has("extruder")))
++                continue;
++            const auto& paint = volume->mmu_segmentation_facets.get_data();
++            const auto& states = paint.used_states;
++            // Faces absent from the paint map use the underlying volume's filament.
++            if (paint.triangles_to_split.size() < volume->mesh().its.indices.size() ||
++                states.empty() || states.front())
++                add_filament(std::max(volume->extruder_id(), 1));
++            for (size_t state = 1; state < states.size(); ++state)
++                if (states[state]) add_filament(static_cast<int>(state));
++        }
++        for (const auto& range : object->layer_config_ranges)
++            if (const auto* filament = range.second.option("extruder")) add_filament(filament->getInt());
++        if (const auto* support = object->get_config_value<ConfigOptionBool>(config, "enable_support");
++            support && support->value) {
++            for (const char* key : {"support_filament", "support_interface_filament"})
++                if (const auto* filament = object->get_config_value<ConfigOptionInt>(config, key))
++                    add_filament(filament->value);
++        }
++    }
++    return {used.begin(), used.end()};
++}
++
+ std::vector<std::string> Session::modified_options(PresetKind kind) const
+ {
+     return m_impl->collection(kind).current_dirty_options();
+@@ -950,9 +1024,15 @@
+     im.plates.clear();
+ 
+     auto make_plate = [&](const std::vector<int>& obj_indices,
+-                          const std::set<std::pair<int, int>>* instances = nullptr) {
++                          const std::set<std::pair<int, int>>* instances = nullptr,
++                          const PlateData* source_plate = nullptr) {
+         auto plate = std::make_unique<Impl::Plate>();
+         plate->id = im.next_plate_id++;
++        if (source_plate) {
++            plate->filament_map = source_plate->filament_maps;
++            if (const auto* volumes = source_plate->config.option<ConfigOptionInts>("filament_volume_map"))
++                plate->filament_volume_map = volumes->values;
++        }
+         for (int oi : obj_indices) {
+             if (oi < 0 || static_cast<size_t>(oi) >= loaded.objects.size())
+                 continue;
+@@ -987,7 +1067,7 @@
+             std::set<int> objects;
+             for (const auto& [object, instance] : instances)
+                 objects.insert(object);
+-            make_plate(std::vector<int>(objects.begin(), objects.end()), &instances);
++            make_plate(std::vector<int>(objects.begin(), objects.end()), &instances, pd);
+         }
+         // If none of the plate data referenced any objects (a malformed 3mf), fall
+         // back to a single-plate open so we do not land the session plate-less.

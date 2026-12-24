@@ -7,14 +7,21 @@ struct PrintProject: Sendable {
         let name: String
         let engineIndex: Int
         let partNames: [String]
+        fileprivate let filamentMap: [Int]
+        fileprivate let filamentMapMode: String?
         fileprivate let previewPaths: [String]
     }
 
     let name: String
     let printerModel: String?
     let nozzleProfile: String?
+    let processProfile: String?
     let filamentTypes: [String]
     let filamentColors: [String]
+    let filamentPresets: [String]
+    let filamentMapMode: String?
+    let filamentMap: [Int]
+    let physicalExtruderMap: [Int]
     let plates: [Plate]
     let requiresGeometryProfile: Bool
     let previews: [String: Data]
@@ -75,25 +82,39 @@ struct PrintProject: Sendable {
         }
         self.init(name: url.lastPathComponent, printerModel: printerSettings?.printer_model,
                   nozzleProfile: printerSettings?.printer_settings_id,
+                  processProfile: printerSettings?.print_settings_id,
                   filamentTypes: printerSettings?.filament_type ?? [],
-                  filamentColors: printerSettings?.filamentColors ?? [], plates: plates,
+                  filamentColors: printerSettings?.filamentColors ?? [],
+                  filamentPresets: printerSettings?.filament_settings_id ?? [],
+                  filamentMapMode: printerSettings?.filament_map_mode,
+                  filamentMap: printerSettings?.filamentMap ?? [],
+                  physicalExtruderMap: printerSettings?.physicalExtruderMap ?? [], plates: plates,
                   previews: previews, requiresGeometryProfile: false)
     }
 
     private init(geometryAt url: URL) {
         let plate = Plate(id: "1", name: url.deletingPathExtension().lastPathComponent,
-                          engineIndex: 0, partNames: [], previewPaths: [])
-        self.init(name: url.lastPathComponent, printerModel: nil, nozzleProfile: nil, filamentTypes: [], filamentColors: [],
+                          engineIndex: 0, partNames: [], filamentMap: [], filamentMapMode: nil, previewPaths: [])
+        self.init(name: url.lastPathComponent, printerModel: nil, nozzleProfile: nil, processProfile: nil,
+                  filamentTypes: [], filamentColors: [], filamentPresets: [], filamentMapMode: nil,
+                  filamentMap: [], physicalExtruderMap: [],
                   plates: [plate], previews: [:], requiresGeometryProfile: true)
     }
 
-    private init(name: String, printerModel: String?, nozzleProfile: String?, filamentTypes: [String], filamentColors: [String], plates: [Plate],
+    private init(name: String, printerModel: String?, nozzleProfile: String?, processProfile: String?,
+                 filamentTypes: [String], filamentColors: [String], filamentPresets: [String],
+                 filamentMapMode: String?, filamentMap: [Int], physicalExtruderMap: [Int], plates: [Plate],
                  previews: [String: Data], requiresGeometryProfile: Bool) {
         self.name = name
         self.printerModel = printerModel
         self.nozzleProfile = nozzleProfile
+        self.processProfile = processProfile
         self.filamentTypes = filamentTypes
         self.filamentColors = filamentColors
+        self.filamentPresets = filamentPresets
+        self.filamentMapMode = filamentMapMode
+        self.filamentMap = filamentMap
+        self.physicalExtruderMap = physicalExtruderMap
         self.plates = plates
         self.previews = previews
         self.requiresGeometryProfile = requiresGeometryProfile
@@ -111,19 +132,51 @@ struct PrintProject: Sendable {
     private struct PrinterSettings: Decodable {
         let printer_model: String?
         let printer_settings_id: String?
+        let print_settings_id: String?
         let filament_type: [String]?
+        let filament_settings_id: [String]?
+        let filament_map_mode: String?
+        let filamentMap: [Int]
+        let physicalExtruderMap: [Int]
         let filamentColors: [String]?
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             printer_model = try? values.decode(String.self, forKey: .printer_model)
             printer_settings_id = try? values.decode(String.self, forKey: .printer_settings_id)
+            print_settings_id = try? values.decode(String.self, forKey: .print_settings_id)
             filament_type = try? values.decode([String].self, forKey: .filament_type)
+            filament_settings_id = try? values.decode([String].self, forKey: .filament_settings_id)
+            filament_map_mode = try? values.decode(String.self, forKey: .filament_map_mode)
+            func integers(_ key: CodingKeys) -> [Int] {
+                if let numbers = try? values.decode([Int].self, forKey: key) { return numbers }
+                guard let strings = try? values.decode([String].self, forKey: key) else { return [] }
+                let numbers = strings.compactMap(Int.init)
+                return numbers.count == strings.count ? numbers : []
+            }
+            filamentMap = integers(.filament_map)
+            physicalExtruderMap = integers(.physical_extruder_map)
             filamentColors = (try? values.decode([String].self, forKey: .filament_colour))
                 ?? (try? values.decode([String].self, forKey: .filament_color))
         }
 
-        private enum CodingKeys: String, CodingKey { case printer_model, printer_settings_id, filament_type, filament_colour, filament_color }
+        private enum CodingKeys: String, CodingKey {
+            case printer_model, printer_settings_id, print_settings_id, filament_type, filament_colour, filament_color
+            case filament_settings_id, filament_map_mode, filament_map, physical_extruder_map
+        }
+    }
+
+    func nozzleMappingMode(plateID: String) -> String? {
+        plates.first { $0.id == plateID }?.filamentMapMode ?? filamentMapMode
+    }
+
+    func projectExtruder(for filament: Int, plateID: String) -> Int? {
+        let plateMap = plates.first { $0.id == plateID }?.filamentMap ?? []
+        let map = plateMap.isEmpty ? filamentMap : plateMap
+        guard map.indices.contains(filament), map[filament] > 0 else { return nil }
+        let nozzle = map[filament] - 1
+        guard physicalExtruderMap.indices.contains(nozzle), (0...1).contains(physicalExtruderMap[nozzle]) else { return nil }
+        return physicalExtruderMap[nozzle]
     }
 
     private enum ImportError: LocalizedError {
@@ -162,7 +215,10 @@ private final class PlateReader: NSObject, XMLParserDelegate {
                 objectNames[id] ?? String(format: L("Onderdeel %@"), id)
             }
             return .init(id: String(number), name: name.isEmpty ? L("Bouwplaat") + " " + String(number) : name,
-                         engineIndex: number - 1, partNames: names, previewPaths: previewPaths)
+                         engineIndex: number - 1, partNames: names,
+                         filamentMap: (plate.metadata["filament_maps"] ?? "").split(whereSeparator: \.isWhitespace).compactMap { Int($0) },
+                         filamentMapMode: plate.metadata["filament_map_mode"],
+                         previewPaths: previewPaths)
         }
     }
 

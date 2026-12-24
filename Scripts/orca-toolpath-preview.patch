@@ -1,0 +1,110 @@
+diff --git a/src/mobile/core/Session.hpp b/src/mobile/core/Session.hpp
+--- a/src/mobile/core/Session.hpp
++++ b/src/mobile/core/Session.hpp
+@@ -462,6 +462,9 @@
+     MeshData                 mesh(unsigned long id) const;
+     MeshData                 mesh(unsigned long id, std::size_t triangle_limit) const;
+     PreviewData              preview() const;
++    bool                     export_layer_preview(const std::string& path) const;
++    static bool              read_gcode_preview(const std::string& gcode, const std::string& path,
++                                                const std::function<void()>& check_memory);
+ 
+ private:
+     struct Impl;
+diff --git a/src/mobile/core/Session.cpp b/src/mobile/core/Session.cpp
+--- a/src/mobile/core/Session.cpp
++++ b/src/mobile/core/Session.cpp
+@@ -508,6 +508,10 @@
+ std::string Session::option(const std::string& key) const
+ {
+     Impl& im = *m_impl;
++    if (key == "curr_bed_type") {
++        const auto config = im.bundle.full_config(false);
++        if (const auto* opt = config.option(key)) return opt->serialize();
++    }
+     if (const PresetCollection* c = im.owner_of(key)) {
+         if (const ConfigOption* opt = c->get_edited_preset().config.option(key))
+             return opt->serialize();
+@@ -518,6 +522,15 @@
+ bool Session::set_option(const std::string& key, const std::string& value)
+ {
+     Impl&             im = *m_impl;
++    if (key == "curr_bed_type") {
++        try {
++            im.bundle.project_config.set_deserialize_strict(key, value);
++        } catch (const std::exception&) {
++            return false;
++        }
++        im.current().sliced = false;
++        return true;
++    }
+     PresetCollection* c  = im.owner_of(key);
+     if (c == nullptr)
+         return false;
+@@ -1921,6 +1930,66 @@
+     return rgba;
+ }
+ 
++// Keep preview storage bounded without duplicating GCodeProcessor's move list.
++static bool write_layer_preview(const GCodeProcessorResult& result, const std::string& path)
++{
++    struct Segment {
++        uint32_t layer;
++        uint32_t attributes; // filament index in the low byte, line kind in the next byte
++        float start_x, start_y, end_x, end_y, z;
++    };
++    static_assert(sizeof(Segment) == 28);
++
++    constexpr size_t target_segments = 2000000;
++    const auto& moves = result.moves;
++    const size_t stride = std::max<size_t>(1, (moves.size() + target_segments - 1) / target_segments);
++    boost::nowide::ofstream output(path, std::ios::binary);
++    if (!output) return false;
++    output.write("MTP1", 4);
++    const uint32_t sampled = stride > 1 ? 1 : 0;
++    output.write(reinterpret_cast<const char*>(&sampled), sizeof(sampled));
++
++    std::set<unsigned int> extrusion_layers;
++    for (size_t i = 1; i < moves.size(); ++i) {
++        const auto& previous = moves[i - 1].position;
++        const auto& move = moves[i];
++        if (move.type != EMoveType::Extrude && move.type != EMoveType::Travel)
++            continue;
++        if (previous.x() == move.position.x() && previous.y() == move.position.y())
++            continue;
++        // Keep one extrusion from every actual layer even on sampled previews.
++        const bool first_extrusion = move.type == EMoveType::Extrude && extrusion_layers.insert(move.layer_id).second;
++        if (i % stride != 0 && !first_extrusion)
++            continue;
++        uint32_t kind = 0;
++        if (move.type == EMoveType::Travel)
++            kind = 3;
++        else if (move.extrusion_role == erWipeTower)
++            kind = 2;
++        else if (move.extrusion_role == erSupportMaterial || move.extrusion_role == erSupportMaterialInterface ||
++                 move.extrusion_role == erSupportTransition)
++            kind = 1;
++        const Segment line { move.layer_id, uint32_t(move.extruder_id) | (kind << 8),
++                             previous.x(), previous.y(), move.position.x(), move.position.y(), move.position.z() };
++        output.write(reinterpret_cast<const char*>(&line), sizeof(line));
++    }
++    output.close();
++    return bool(output) && !extrusion_layers.empty();
++}
++
++bool Session::export_layer_preview(const std::string& path) const
++{
++    return m_impl->current().exported && write_layer_preview(m_impl->current().gcode_result, path);
++}
++
++bool Session::read_gcode_preview(const std::string& gcode, const std::string& path,
++                                 const std::function<void()>& check_memory)
++{
++    GCodeProcessor processor;
++    processor.process_file(gcode, check_memory);
++    return write_layer_preview(processor.get_result(), path);
++}
++
+ PreviewData Session::preview() const
+ {
+     const Impl& im = *m_impl;
