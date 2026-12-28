@@ -1,6 +1,10 @@
 # Madake Slicer
 
-Madake Slicer runs on iPhone and iPad with iOS 17 or iPadOS 17 or later. Open `PrintLAN.xcodeproj` in Xcode and select a device and your development team to build and sign the app. In wider windows, the Printer tab shows the camera and controls side by side, and the 3D build-plate preview can grow taller.
+Import an existing 3D model, slice it on your iPhone or iPad, and send it directly to a compatible Bambu Lab printer on your local Wi-Fi. Madake is open source and has been tested mainly on the X2D.
+
+**[Try the free beta on TestFlight](https://testflight.apple.com/join/bW2eQ8rK)** · iOS/iPadOS 17 or later. No Madake account, trial, or purchase required. You can try importing and slicing without a printer.
+
+In wider windows, the Printer tab shows the camera and controls side by side, and the 3D build-plate preview can grow taller.
 
 Use **Projects → Add website** to save your own model-site shortcuts. The sites open in Madake's browser. Supported downloads can open directly in Madake. Tap the Safari icon to open the current page in your default browser.
 
@@ -72,7 +76,7 @@ Early development builds used a patched iPhone CI library. Release builds use th
 
 For FTPS, run `Scripts/build-transfer.sh /path/to/temporary-build-directory`. The script verifies the source archives and stages the static libraries in `TransferBuild`. You need Xcode, CMake, and curl.
 
-Select your development team and a connected iPhone in Xcode. Use a unique bundle identifier if needed. Import a test model through Files.
+Open `PrintLAN.xcodeproj` in Xcode. Select your development team and a connected iPhone in Xcode. Use a unique bundle identifier if needed. Import a test model through Files.
 
 ### Initial slicing test
 
