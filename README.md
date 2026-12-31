@@ -2,13 +2,21 @@
 
 Import an existing 3D model, slice it on your iPhone or iPad, and send it directly to a compatible Bambu Lab printer on your local Wi-Fi. Madake is open source and has been tested mainly on the X2D.
 
-**[Try the free beta on TestFlight](https://testflight.apple.com/join/bW2eQ8rK)** · iOS/iPadOS 17 or later. No Madake account, trial, or purchase required. You can try importing and slicing without a printer.
+**[Get Madake Slicer on the App Store (free)](https://apps.apple.com/app/madake-slicer/id6851677117)** · [Try upcoming builds on TestFlight](https://testflight.apple.com/join/bW2eQ8rK) · iOS/iPadOS 17 or later.
+
+The current App Store release is free. No Madake account, trial, or purchase is required. You can try importing and slicing without a printer.
 
 In wider windows, the Printer tab shows the camera and controls side by side, and the 3D build-plate preview can grow taller.
 
 Use **Projects → Add website** to save your own model-site shortcuts. The sites open in Madake's browser. Supported downloads can open directly in Madake. Tap the Safari icon to open the current page in your default browser.
 
 Madake opens 3MF, STL, OBJ, STEP, AMF, and PLY files. For a standalone model, choose a printer, nozzle, and filament profile. Madake reads the embedded settings from Bambu 3MF projects. You can preview and arrange parts on a build plate, then slice it with Orca to create a print package. The **Printer** tab shows status and controls the printer over the local network.
+
+## Try slicing without a printer
+
+1. Download the [sample STL](docs/review-sample.stl) (a 15 × 15 × 2 mm rectangle) and save it to Files.
+2. In Madake, open **Projects → Import model** and select the STL.
+3. Choose a printer profile and filament, inspect the build plate, and tap **Slice build plate**. You can export the result without connecting a printer.
 
 ## LAN setup
 
@@ -66,7 +74,7 @@ OrcaPad's App Store listing describes on-device slicing on iPhone and Bambu cont
 
 Madake and its statically linked Orca engine are distributed together under GNU AGPLv3. OrcaSlicer and the mobile fork publish their source under AGPLv3. We publish the full corresponding source, including patches and build inputs, with every binary release. [OrcaSlicer license](https://github.com/OrcaSlicer/OrcaSlicer/blob/main/LICENSE.txt) · [AGPLv3](https://spdx.org/licenses/AGPL-3.0-only.html)
 
-The distribution plan includes the App Store and a separate IPA alongside the corresponding source. OrcaPad offers a comparable example for an Orca-based app. Thunder and Voyager offer separate iOS builds. The [release notes](docs/app-store-release.md#distribution-terms) describe the distribution decision and the remaining questions about App Store terms.
+Madake is available on the App Store. The distribution plan also includes a separate IPA alongside the corresponding source. OrcaPad offers a comparable example for an Orca-based app. Thunder and Voyager offer separate iOS builds. The [release notes](docs/app-store-release.md#distribution-terms) describe the distribution decision and the remaining questions about App Store terms.
 
 ### Build Orca for iPhone
 

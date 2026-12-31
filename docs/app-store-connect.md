@@ -29,11 +29,9 @@ No Madake account is required. Madake Slicer is an independent open-source app.
 - The build uses platform TLS and bundles standard TLS via curl and Mbed TLS for printer transfer. Complete Export Compliance for the distribution territories and attach any required documentation. [Apple export compliance documentation](https://developer.apple.com/help/app-store-connect/reference/app-information/export-compliance-documentation-for-encryption/)
 - Supply screenshots of the final iPhone and iPad build, a support contact, and [review instructions](review-notes.md) with the hardware demo video and sample STL.
 
-## Store-only trial and one-time unlock
+## Free App Store release
 
-The App Store edition is planned as a free download with a **7-day Trial** non-consumable at Apple’s free price tier and a separate paid **Full Unlock** non-consumable. The trial expires without an automatic charge. Show the trial duration, which features require purchase after expiry, and the localized unlock price before the user starts the trial. Offer purchase restoration.
-
-The GitHub edition and corresponding source remain available without the Store purchase gate. Add the StoreKit flow to the App Store edition, choose the unlock price and scope, and verify trial expiry and restoration in the sandbox before submission. Add the two products to App Store Connect and include trial and restore instructions in App Review notes. [App Review Guidelines 3.1.1](https://developer.apple.com/app-store/review/guidelines/#in-app-purchase)
+The current App Store release is free and does not use a trial, subscriptions, paid unlocks, or purchase restoration. Keep the App Store price free and verify access on a fresh install and upgrade before submission. Do not configure purchase products for this release.
 
 ## Signing and release files
 
