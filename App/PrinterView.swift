@@ -268,6 +268,9 @@ struct PrinterView: View {
                             }
                             notificationSettings
                             Section(L("Over Madake Slicer")) {
+                                if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !version.isEmpty {
+                                    LabeledContent(L("Versie"), value: version)
+                                }
                                 NavigationLink(L("Privacybeleid")) {
                                     MadakeLegalText(title: L("Privacybeleid"), filename: "Privacy.txt")
                                 }
